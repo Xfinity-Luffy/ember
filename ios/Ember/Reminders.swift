@@ -56,6 +56,8 @@ struct MaintenanceItem: Codable, Identifiable, Equatable {
 
 /// A parking meter or time-limited spot. The person picks when to be reminded.
 struct ParkingTimer: Codable, Equatable {
+    /// Each vehicle has its own timer.
+    var vehicleId: UUID
     var vehicleName: String
     var ends: Date
     var started = Date()
@@ -86,20 +88,20 @@ struct ParkingTimer: Codable, Equatable {
         return "\(h) hr \(m) min"
     }
 
-    private static let storeKey = "ember.parkingTimer"
+    private static let storeKey = "ember.parkingTimers"
     private static let choiceKey = "ember.parkingReminderChoice"
 
-    static func load() -> ParkingTimer? {
-        guard let d = UserDefaults.standard.data(forKey: storeKey) else { return nil }
-        return try? JSONDecoder().decode(ParkingTimer.self, from: d)
+    /// All running timers, one per vehicle at most.
+    static func loadAll() -> [UUID: ParkingTimer] {
+        guard let d = UserDefaults.standard.data(forKey: storeKey),
+              let list = try? JSONDecoder().decode([ParkingTimer].self, from: d) else { return [:] }
+        return Dictionary(list.map { ($0.vehicleId, $0) }, uniquingKeysWith: { a, _ in a })
     }
-    static func save(_ t: ParkingTimer?) {
-        if let t, let d = try? JSONEncoder().encode(t) {
-            UserDefaults.standard.set(d, forKey: storeKey)
-            UserDefaults.standard.set(t.remindMinutesBefore, forKey: choiceKey)   // next time starts the same
-        } else {
-            UserDefaults.standard.removeObject(forKey: storeKey)
-        }
+    static func saveAll(_ all: [UUID: ParkingTimer]) {
+        if let d = try? JSONEncoder().encode(Array(all.values)) { UserDefaults.standard.set(d, forKey: storeKey) }
+    }
+    static func rememberChoice(_ minutes: [Int]) {
+        UserDefaults.standard.set(minutes, forKey: choiceKey)   // next time starts the same
     }
     /// The reminder times picked last time (default: 10 minutes before and when time is up).
     static var lastChoice: Set<Int> {
@@ -128,8 +130,10 @@ enum Reminders {
 
     private static let parkingPrefix = "ember.parking."
 
+    private static func parkingPrefix(_ vehicle: UUID) -> String { parkingPrefix + vehicle.uuidString + "." }
+
     static func schedule(_ timer: ParkingTimer) async {
-        cancelParking()
+        await cancelParking(for: timer.vehicleId)
         guard await ensureAllowed() else { return }
         for minutes in timer.remindMinutesBefore.sorted(by: >) {
             let fire = timer.ends.addingTimeInterval(TimeInterval(-minutes * 60))
@@ -145,15 +149,18 @@ enum Reminders {
             }
             content.sound = .default
             content.interruptionLevel = minutes <= 5 ? .timeSensitive : .active
-            content.userInfo = ["url": "ember://parking"]
+            content.userInfo = ["url": "ember://parking?vehicle=\(timer.vehicleId.uuidString)"]
             let trigger = UNTimeIntervalNotificationTrigger(timeInterval: fire.timeIntervalSinceNow, repeats: false)
-            try? await center.add(UNNotificationRequest(identifier: parkingPrefix + "\(minutes)", content: content, trigger: trigger))
+            try? await center.add(UNNotificationRequest(identifier: parkingPrefix(timer.vehicleId) + "\(minutes)",
+                                                        content: content, trigger: trigger))
         }
     }
 
-    static func cancelParking() {
-        // Custom reminder times have their own IDs, so remove every parking one.
-        center.removePendingNotificationRequests(withIdentifiers: (0...720).map { parkingPrefix + "\($0)" })
+    /// Removes one vehicle's parking reminders (other vehicles' timers keep theirs).
+    static func cancelParking(for vehicle: UUID) async {
+        let prefix = parkingPrefix(vehicle)
+        let ids = await center.pendingNotificationRequests().map(\.identifier).filter { $0.hasPrefix(prefix) }
+        center.removePendingNotificationRequests(withIdentifiers: ids)
     }
 
     // Maintenance: a reminder a week before and on the due date, at 9 AM.
@@ -174,7 +181,7 @@ enum Reminders {
                 content.title = daysBefore == 0 ? "\(item.title) is due today" : "\(item.title) is due in a week"
                 content.body = "\(v.name). Mark it done in Ember when it's taken care of."
                 content.sound = .default
-                content.userInfo = ["url": "ember://maintenance"]
+                content.userInfo = ["url": "ember://maintenance?vehicle=\(v.id.uuidString)"]
                 let comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: at)
                 let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
                 let id = "ember.maint.\(v.id.uuidString).\(item.id.uuidString).\(daysBefore)"

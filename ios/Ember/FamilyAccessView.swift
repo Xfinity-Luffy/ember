@@ -241,48 +241,121 @@ enum QRCode {
 
 // MARK: - Receiving an invite
 
-/// "I have an invite": scan or paste what the owner sent.
+/// "I have an invite": scan the owner's QR code, or paste the message they sent.
 struct ReceiveInviteView: View {
     @EnvironmentObject private var car: CarController
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var scanning = false
+    @State private var pasting = false
     @State private var problem: String?
+    @FocusState private var fieldFocused: Bool
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    Button { scanning = true } label: { Label("Scan their QR code", systemImage: "qrcode.viewfinder") }
-                } footer: {
-                    Text("The car's owner makes this in Ember: Settings, Family access, Share with someone.")
-                }
-                Section("Or paste the message") {
-                    TextField("EMBER-FAMILY:…", text: $text, axis: .vertical)
-                        .font(.system(.footnote, design: .monospaced))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button("Add car") { use(text) }.disabled(text.isEmpty)
-                }
-                if let problem {
-                    Section { Text(problem).foregroundStyle(.red) }
+            ZStack {
+                EmberBackground(running: false)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Image(systemName: "person.2.fill").font(.system(size: 30)).foregroundStyle(Palette.cool)
+                            Text("Add a car someone shared with you").font(.title3.weight(.bold))
+                            Text("The car's owner makes the invite in Ember: Settings, Family access, Share with someone. Use either option below.")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+
+                        option(symbol: "qrcode.viewfinder", title: "Scan the QR code",
+                               detail: "Point your camera at the code on the owner's phone.") {
+                            problem = nil
+                            scanning = true
+                        }
+
+                        option(symbol: "doc.on.clipboard", title: "Paste the invite message",
+                               detail: "If they sent it as a text or email, copy it and paste it here.") {
+                            problem = nil
+                            withAnimation(.easeInOut(duration: 0.2)) { pasting = true }
+                            fieldFocused = true
+                        }
+
+                        if pasting {
+                            VStack(alignment: .leading, spacing: 10) {
+                                TextField("EMBER-FAMILY:…", text: $text, axis: .vertical)
+                                    .font(.system(.footnote, design: .monospaced))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .lineLimit(3...6)
+                                    .focused($fieldFocused)
+                                    .padding(12)
+                                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                                HStack(spacing: 10) {
+                                    PasteButton(payloadType: String.self) { strings in
+                                        if let first = strings.first { text = first }
+                                    }
+                                    .buttonBorderShape(.capsule)
+                                    .labelStyle(.titleAndIcon)
+                                    Spacer()
+                                    Button { use(text) } label: {
+                                        Text("Add car").fontWeight(.semibold).padding(.horizontal, 22).frame(minHeight: 44)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .glass(Capsule(), tint: Palette.accent.opacity(0.45), interactive: true)
+                                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                }
+                            }
+                            .padding(16)
+                            .glassCard(20)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+
+                        if let problem {
+                            Label(problem, systemImage: "exclamationmark.triangle.fill")
+                                .font(.footnote).foregroundStyle(.orange)
+                        }
+
+                        Label("After adding, go to the car. The first time, your iPhone asks for the bridge's 6-digit passkey; the owner can tell you, or it shows in Settings if they included it.",
+                              systemImage: "dot.radiowaves.left.and.right")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    .padding(20)
                 }
             }
-            .navigationTitle("Family invite")
+            .navigationTitle("I have an invite")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
             .sheet(isPresented: $scanning) {
-                KeyScannerSheet(onKey: { _ in problem = "That's an owner key, not a family invite. Add it under Add vehicle instead." },
+                KeyScannerSheet(onKey: { _ in problem = "That's an owner key, not a family invite. Add it under Add a vehicle instead." },
                                 onInvite: { use($0.text) })
             }
         }
+    }
+
+    private func option(symbol: String, title: String, detail: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 16) {
+                ZStack {
+                    Circle().fill(Palette.accent.opacity(0.18))
+                    Image(systemName: symbol).font(.system(size: 22, weight: .semibold)).foregroundStyle(Palette.accent)
+                }
+                .frame(width: 52, height: 52)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title).font(.headline)
+                    Text(detail).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.leading)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.tertiary)
+            }
+            .padding(16)
+            .glassCard(22, interactive: true)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func use(_ raw: String) {
         // A pasted message may have words around the code.
         let token = raw.split(whereSeparator: { $0.isWhitespace }).first { $0.uppercased().hasPrefix(FamilyInvite.prefix) }
         guard let token, let invite = FamilyInvite(text: String(token)) else {
-            problem = "That doesn't look like an Ember family invite."
+            problem = "That doesn't look like an Ember invite. Ask the owner to send it again, or scan their QR code instead."
             return
         }
         if let error = car.addFamilyVehicle(invite) { problem = error } else { dismiss() }

@@ -67,8 +67,10 @@ final class CarController: ObservableObject {
     @Published var confirmTrunk = false
     /// A link to open (from a tapped reminder or a Control Center button).
     @Published var pendingLink: URL?
-    /// Running parking timer, if any.
-    @Published private(set) var parkingTimer: ParkingTimer? = ParkingTimer.load()
+    /// Running parking timers, one per vehicle at most.
+    @Published private(set) var parkingTimers: [UUID: ParkingTimer] = ParkingTimer.loadAll()
+    /// The timer for the vehicle on screen (another car's timer doesn't show here).
+    var parkingTimer: ParkingTimer? { parkingTimers[selectedVehicle.id] }
     /// Shows the maintenance list (also from a tapped reminder).
     @Published var showingMaintenance = false
     /// Adding or removing a family key right now.
@@ -557,10 +559,11 @@ final class CarController: ObservableObject {
     // MARK: Parking timer
 
     func startParking(ends: Date, remind: Set<Int>, spot: CLLocationCoordinate2D?, place: String?) {
-        let t = ParkingTimer(vehicleName: carName, ends: ends, remindMinutesBefore: remind.sorted(),
+        let t = ParkingTimer(vehicleId: selectedVehicle.id, vehicleName: carName, ends: ends, remindMinutesBefore: remind.sorted(),
                              latitude: spot?.latitude, longitude: spot?.longitude, place: place)
-        parkingTimer = t
-        ParkingTimer.save(t)
+        parkingTimers[t.vehicleId] = t
+        ParkingTimer.saveAll(parkingTimers)
+        ParkingTimer.rememberChoice(t.remindMinutesBefore)
         Task {
             if await Reminders.ensureAllowed() {
                 await Reminders.schedule(t)
@@ -573,15 +576,19 @@ final class CarController: ObservableObject {
     func addParkingTime(minutes: Int) {
         guard var t = parkingTimer else { return }
         t.ends = max(t.ends, Date()).addingTimeInterval(TimeInterval(minutes * 60))
-        parkingTimer = t
-        ParkingTimer.save(t)
+        parkingTimers[t.vehicleId] = t
+        ParkingTimer.saveAll(parkingTimers)
         Task { await Reminders.schedule(t) }
     }
 
     func stopParking() {
-        parkingTimer = nil
-        ParkingTimer.save(nil)
-        Reminders.cancelParking()
+        stopParking(for: selectedVehicle.id)
+    }
+
+    func stopParking(for vehicle: UUID) {
+        guard parkingTimers.removeValue(forKey: vehicle) != nil else { return }
+        ParkingTimer.saveAll(parkingTimers)
+        Task { await Reminders.cancelParking(for: vehicle) }
     }
 
     // MARK: Status widget
@@ -686,6 +693,8 @@ final class CarController: ObservableObject {
         saveVehicles()
         hasKey = SecretStore.load(account: selectedVehicle.keychainAccount) != nil
         alarmTriggeredAt = nil
+        lowBatteryStartWarning = nil   // a question about the other car
+        confirmTrunk = false
         rebuildTransport()
         Haptics.tap()
         show("Now controlling \(selectedVehicle.name)", kind: .info)
@@ -732,9 +741,11 @@ final class CarController: ObservableObject {
         SecretStore.load(account: vehicle.keychainAccount) != nil
     }
 
-    /// Removes a car and everything stored for it. The last car can't be removed.
+    /// Removes a car and everything stored for it, including its reminders.
     func deleteVehicle(_ id: UUID) {
         guard let v = vehicles.first(where: { $0.id == id }) else { return }
+        stopParking(for: id)
+        weatherCache[id] = nil
         SecretStore.delete(account: v.keychainAccount)
         UserDefaults.standard.removeObject(forKey: v.peripheralKey)
         UserDefaults.standard.removeObject(forKey: v.spotKey)
@@ -749,6 +760,7 @@ final class CarController: ObservableObject {
             rebuildTransport()     // stops talking to any bridge
         }
         saveVehicles()
+        rescheduleMaintenance()    // drops the removed car's maintenance reminders
     }
 
     /// "Try the demo car" on the welcome screen: a pretend car to explore with.
@@ -799,13 +811,15 @@ final class CarController: ObservableObject {
             case .automatic: t = AutoTransport(ble: ble(), cloud: CloudTransport(host: relayHost, key: key))
             }
         }
-        t.onLinkChange = { [weak self] new in
-            guard let self else { return }
+        // Every callback checks it still comes from the current vehicle's connection, so a
+        // late message from the car you just switched away from can't land on this one.
+        t.onLinkChange = { [weak self, weak t] new in
+            guard let self, let t, self.transport === t else { return }
             self.link = new
             if new.isUsable { self.syncWalkAwaySetting() } else { self.syncedWalkAway = nil }
         }
-        t.onStatus = { [weak self] new in
-            guard let self else { return }
+        t.onStatus = { [weak self, weak t] new in
+            guard let self, let t, self.transport === t else { return }
             if new.alarmTriggered && !self.status.alarmTriggered {
                 self.alarmTriggeredAt = Date()
                 Haptics.error()
@@ -819,14 +833,24 @@ final class CarController: ObservableObject {
                                                      source: .automatic))
             }
             self.status = new
-            RunningActivity.update(name: self.carName, type: self.selectedVehicle.type, status: new)
+            RunningActivity.update(vehicle: self.selectedVehicle.id, name: self.carName, type: self.selectedVehicle.type, status: new)
             self.publishStatusSnapshot()
         }
-        t.onError = { [weak self] in self?.show($0, kind: .error) }
-        t.onVehicle = { [weak self] in self?.vehicle = $0; self?.publishStatusSnapshot() }
-        t.onCellular = { [weak self] in self?.cellular = $0 }
-        t.onDiag = { [weak self] new in
-            guard let self else { return }
+        t.onError = { [weak self, weak t] message in
+            guard let self, let t, self.transport === t else { return }
+            self.show(message, kind: .error)
+        }
+        t.onVehicle = { [weak self, weak t] new in
+            guard let self, let t, self.transport === t else { return }
+            self.vehicle = new
+            self.publishStatusSnapshot()
+        }
+        t.onCellular = { [weak self, weak t] new in
+            guard let self, let t, self.transport === t else { return }
+            self.cellular = new
+        }
+        t.onDiag = { [weak self, weak t] new in
+            guard let self, let t, self.transport === t else { return }
             var d = new
             // A re-read of the same results keeps its original time.
             if d.haveResults, !self.diag.scanning, self.diag.haveResults, d.codes == self.diag.codes {

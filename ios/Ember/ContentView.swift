@@ -76,6 +76,14 @@ struct ContentView: View {
     }
 
     /// ember://lock, unlock, start, trunk, location, parking, maintenance, home (from widgets and the Live Activity).
+    /// A reminder names its vehicle (ember://parking?vehicle=<id>); show that one.
+    private func selectVehicle(from url: URL) {
+        guard let s = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "vehicle" })?.value,
+              let id = UUID(uuidString: s), id != car.selectedVehicle.id,
+              car.vehicles.contains(where: { $0.id == id }) else { return }
+        car.selectVehicle(id)
+    }
+
     private func handleLink(_ url: URL) {
         guard url.scheme == EmberLink.scheme, car.hasVehicles else { return }
         showSettings = false
@@ -88,8 +96,13 @@ struct ContentView: View {
             if car.status.engineRunning { car.notify("\(car.carName) is already running", kind: .info) }
             else { car.requestStart(source: .widget) }
         case "trunk": car.selectedTab = .remote; car.confirmTrunk = true   // always asks first
-        case "location", "parking": car.selectedTab = .location
-        case "maintenance": car.selectedTab = .vehicle; car.showingMaintenance = true
+        case "location", "parking":
+            selectVehicle(from: url)
+            car.selectedTab = .location
+        case "maintenance":
+            selectVehicle(from: url)
+            car.selectedTab = .vehicle
+            car.showingMaintenance = true
         default: car.selectedTab = .remote
         }
     }

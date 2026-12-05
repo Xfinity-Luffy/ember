@@ -8,6 +8,7 @@ struct VehiclesView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var editing: Vehicle?
     @State private var adding = false
+    @State private var receivingInvite = false
 
     var body: some View {
         NavigationStack {
@@ -38,6 +39,17 @@ struct VehiclesView: View {
                         .disabled(!car.canAddVehicle)
                         .opacity(car.canAddVehicle ? 1 : 0.5)
 
+                        if car.canAddVehicle {
+                            Button { receivingInvite = true } label: {
+                                Label("I have an invite", systemImage: "person.2.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 14)
+                                    .glassCard(20, interactive: true)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
                         Text("\(car.vehicles.count) of \(Vehicle.maxCount) · Each vehicle has its own bridge, key, connection and parking spot.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
@@ -54,6 +66,7 @@ struct VehiclesView: View {
             }
             .sheet(item: $editing) { v in VehicleEditView(original: v).environmentObject(car) }
             .sheet(isPresented: $adding) { VehicleEditView(original: nil).environmentObject(car) }
+            .sheet(isPresented: $receivingInvite) { ReceiveInviteView().environmentObject(car) }
         }
     }
 }
