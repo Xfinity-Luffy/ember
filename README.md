@@ -26,6 +26,11 @@ Ember lets your iPhone lock, unlock, start and stop your car over Bluetooth, and
 - **Up to 4 vehicles:** tap the car's name at the top to switch, add or edit. Each vehicle has its own bridge (with its own key), connection type, saved parking spot, color and identification. Enter the VIN and tap **Look up** to fill in year, make, model and trim from NHTSA's free public database.
 - **Connection:** Bluetooth (default), Cellular, or Automatic (Bluetooth when near, cellular when away). Cellular is optional and needs the LTE module and relay server below.
 - **Settings:** car name, demo mode, connection status, bridge key, Face ID for Unlock and Start, defrost with every start, vibration feedback, "Find my bridge again", and pairing help.
+- **Check engine (Vehicle tab):** reads the car's stored trouble codes through the fuel reader, explains common ones in plain English (with how urgent they are), and lets the owner clear them after a repair. The car must be on (engine or just the ignition).
+- **Maintenance (Vehicle tab):** oil change, tire rotation, filters, wipers, brakes and registration, plus your own jobs. Set when each was last done and how often; Ember reminds you a week before and on the day.
+- **Parking timer (Location tab):** for a meter or a time-limited spot. Set how long (or until a time), pick when to be reminded (when time is up, or 5/10/15/30/60 minutes before, as many as you like), and tap the reminder for directions back.
+- **Family access (Settings):** give up to 4 people their own key on their own iPhone, by QR code or message. Turn any of them off later without changing yours. Family keys work over Bluetooth and can't share access or clear codes.
+- **Widgets and Control Center:** Start, Lock and quick-action widgets; a **Car status** widget (fuel, inside temperature, locked or not, check-engine warning, as of the last update); and Lock, Unlock, Start and Open trunk buttons for Control Center and the Lock Screen (iOS 18 and later).
 
 ---
 
@@ -130,7 +135,7 @@ Each output is a short pulse, like pressing a button once. The bridge turns haza
  transceiver CANH ──▶ OBD-II pin 6     transceiver CANL ──▶ OBD-II pin 14
 ```
 
-The bridge only *reads*: it sends the standard "fuel tank level" request and never changes anything in the car. It also only asks while the car is awake (engine running, or the car's own modules already talking), so it can't keep a parked car awake and drain the battery. The reading shows as "Updated N min ago" afterward. If you don't wire this, set `OBD_ENABLED` to `0` in `config.h`.
+The bridge only *reads*: it sends standard requests (fuel level, battery voltage, outside temperature, and check-engine codes when you tap **Check now**). The only thing it ever changes is clearing check-engine codes, and only when the owner taps **Clear codes** and confirms. It also only asks while the car is awake (engine running, or the car's own modules already talking), so it can't keep a parked car awake and drain the battery. The reading shows as "Updated N min ago" afterward. If you don't wire this, set `OBD_ENABLED` to `0` in `config.h`.
 
 **Tire pressure:** your 2021 Mazda3 has a sensor in each tire, but the car shares those readings only in a Mazda-specific format that isn't publicly documented. The Vehicle tab shows tire pressures in demo mode and is ready for real readings, but shows "Not set up yet" until the bridge learns that format.
 
@@ -164,6 +169,8 @@ The bridge only *reads*: it sends the standard "fuel tank level" request and nev
 4. Status shows **Connected**. Try Lock, then Unlock, then hold the power button to start.
 
 After that, the app reconnects automatically whenever you open it near the car.
+
+**Sharing with family.** In **Settings › Family access › Share with someone**, type their name (and, optionally, the passkey) and tap **Make key** while you're next to the car. Ember shows a QR code. On their iPhone they install Ember, tap **I have an invite** and scan it, then pair at the car with the passkey. To turn someone off, tap **Remove** next to their name, also next to the car. Their key is stored in the bridge's flash memory (up to 4), so it survives power cuts; the bridge needs no extra library for this.
 
 ---
 
@@ -220,6 +227,7 @@ In `config.h`: set `LTE_ENABLED` to `1`, `RELAY_HOST` to your relay address, and
 - **Encrypted, paired link.** The bridge only talks over an encrypted Bluetooth connection paired with your passkey.
 - **Signed, one-time commands.** Before each command the app reads a random 16-byte challenge from the bridge. It sends the command plus an HMAC-SHA256 signature over that challenge, made with the secret key. The bridge checks the signature and then throws the challenge away. Someone who records your Bluetooth traffic can't replay it, and someone who only knows the passkey can't send commands.
 - **Lockout.** 5 bad signatures in a row lock the bridge for 60 seconds.
+- **Family keys.** Each family member's key is a separate random key. Only your (owner) key can add or remove them, the new key is encrypted with your key on the way to the bridge, and the request only works with the bridge's current one-time challenge. A family key can't add keys, remove keys or clear codes, and removing it works instantly.
 - **The key stays on your phone.** It's stored in the iPhone Keychain, set to "this device only".
 - **The car's own protections still apply.** The Fortin module handles the immobilizer bypass and shuts the engine off if someone tries to drive without the key.
 
@@ -239,7 +247,10 @@ In `config.h`: set `LTE_ENABLED` to `1`, `RELAY_HOST` to your relay address, and
 | Challenge | `19761279-973c-47a5-8d3d-08d03f22677c` | read, encrypted | 16 random bytes, new after every command |
 | Command | `6a4d6a66-0fe9-48ca-878e-238060417a9d` | write, encrypted | `[cmd][HMAC-SHA256(key, "EMBR" ‖ challenge ‖ cmd)[0..16]]` |
 | Status | `7bdb2e96-9fcf-4522-b098-7264afa1c44d` | read/notify, encrypted | `[1][flags][secs LE16][lastResult][seq]` |
+| Vehicle | `c8877ecc-75f8-4914-a91b-f18cdebf0910` | read/notify, encrypted | fuel, tires, battery, outside and cabin temperature (see `buildVehicle`) |
+| Diag | `5d1f9f4a-3b8e-4c47-9a0e-2a6c1e7d8b31` | read/notify, encrypted | `[1][flags][count][light count][count × code BE16]` |
 
-Commands: `01` lock, `02` unlock, `03` start, `04` stop, `05` aux1 (defrost), `06`/`07` hazards on/off, `08`/`09` panic on/off, `0A` clear alarm warning.
+Commands: `01` lock, `02` unlock, `03` start, `04` stop, `05` aux1 (defrost), `06`/`07` hazards on/off, `08`/`09` panic on/off, `0A` clear alarm warning, `0B`/`0C` walk-away lock on/off, `0D` trunk, `0E` read check-engine codes, `0F` clear them (owner only), `10`/`11` add/remove family key (owner only, key packet).
+A family key sends `[cmd][slot][HMAC(family key, "EMBR" ‖ challenge ‖ cmd)[0..16]]`. Key packet: `[op][slot][new key XOR HMAC(owner, "EMBX" ‖ challenge)][HMAC(owner, "EMBK" ‖ challenge ‖ op ‖ slot ‖ those 32 bytes)[0..16]]`.
 Flags: bit0 running, bit1 status wired, bit2 lock known, bit3 locked, bit4 hazards on, bit5 panic on, bit6 alarm went off, bit7 alarm input wired. Newer bridges add hazard and panic seconds left (LE16 each) after `seq`.
-Results: 0 none, 1 ok, 2 bad key, 3 already running, 4 not running, 5 locked out, 6 bad format, 7 output not wired.
+Results: 0 none, 1 ok, 2 bad key, 3 already running, 4 not running, 5 locked out, 6 bad format, 7 output not wired, 8 car is off, 9 owner only.
