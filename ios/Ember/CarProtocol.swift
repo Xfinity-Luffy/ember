@@ -41,6 +41,7 @@ enum CarCommand: UInt8, CaseIterable {
     case alarmAck = 0x0A  // clear the "alarm went off" warning
     case walkAwayOn = 0x0B   // bridge locks the doors after the phone walks away
     case walkAwayOff = 0x0C
+    case trunk = 0x0D        // pop the trunk / liftgate
 
     /// Short name for the activity log.
     var title: String {
@@ -57,6 +58,7 @@ enum CarCommand: UInt8, CaseIterable {
         case .alarmAck: return "Clear alarm"
         case .walkAwayOn: return "Walk-away lock on"
         case .walkAwayOff: return "Walk-away lock off"
+        case .trunk: return "Open trunk"
         }
     }
 
@@ -73,6 +75,7 @@ enum CarCommand: UInt8, CaseIterable {
         case .panicOff: return "Stopping panic"
         case .alarmAck: return "Clearing alarm"
         case .walkAwayOn, .walkAwayOff: return "Updating walk-away lock"
+        case .trunk: return "Opening trunk"
         }
     }
 }

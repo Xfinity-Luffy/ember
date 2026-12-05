@@ -68,7 +68,7 @@ final class DemoTransport: CarTransport {
             status.panicOn = false; status.panicSecondsRemaining = 0; result = .ok
         case .alarmAck:
             status.alarmTriggered = false; result = .ok
-        case .walkAwayOn, .walkAwayOff:
+        case .walkAwayOn, .walkAwayOff, .trunk:
             result = .ok
         }
         if command == .unlock { status.alarmTriggered = false }

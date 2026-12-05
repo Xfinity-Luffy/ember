@@ -43,6 +43,7 @@ enum Command : uint8_t {
   CMD_ALARM_ACK   = 0x0A,   // clear the "alarm went off" warning
   CMD_WALKAWAY_ON  = 0x0B,  // lock automatically after the phone walks away
   CMD_WALKAWAY_OFF = 0x0C,
+  CMD_TRUNK        = 0x0D,  // pop the trunk / liftgate
 };
 
 enum Result : uint8_t {
@@ -527,6 +528,11 @@ static uint8_t execute(uint8_t cmd) {
       walkAwayOn = true;
       return RES_OK;
 
+    case CMD_TRUNK:
+      if (PIN_TRUNK < 0) return RES_UNSUPPORTED;
+      pulse(PIN_TRUNK);
+      return RES_OK;
+
     case CMD_WALKAWAY_OFF:
       walkAwayOn = false;
       awayPending = false;
@@ -625,6 +631,7 @@ void setup() {
   setOutputIdle(PIN_START);
   setOutputIdle(PIN_STOP);
   setOutputIdle(PIN_AUX1);
+  setOutputIdle(PIN_TRUNK);
   setOutputIdle(PIN_HAZARD);
   setOutputIdle(PIN_PANIC);
   if (runStatusWired()) pinMode(PIN_RUN_STATUS, INPUT_PULLUP);

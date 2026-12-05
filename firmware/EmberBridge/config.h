@@ -34,6 +34,7 @@
 #define PIN_START            27
 #define PIN_STOP             -1   // -1 = module toggles start/stop on the START input
 #define PIN_AUX1             32   // e.g. rear defrost trigger; -1 to disable
+#define PIN_TRUNK            13   // module trunk / liftgate release input; -1 to disable
 
 // Most cheap relay boards switch ON when the input pin is LOW.
 // If your relays click at the wrong time, flip this to HIGH.

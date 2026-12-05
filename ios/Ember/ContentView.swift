@@ -69,7 +69,7 @@ struct ContentView: View {
         .onChange(of: car.link) { _, link in locator.nearCar = link == .ready && !car.demoMode }
     }
 
-    /// ember://lock, unlock, start, location, home (from widgets and the Live Activity).
+    /// ember://lock, unlock, start, trunk, location, home (from widgets and the Live Activity).
     private func handleLink(_ url: URL) {
         guard url.scheme == EmberLink.scheme, car.hasVehicles else { return }
         showSettings = false
@@ -81,6 +81,7 @@ struct ContentView: View {
             car.selectedTab = .remote
             if car.status.engineRunning { car.notify("\(car.carName) is already running", kind: .info) }
             else { car.requestStart(source: .widget) }
+        case "trunk": car.selectedTab = .remote; car.perform(.trunk, source: .widget)
         case "location": car.selectedTab = .location
         default: car.selectedTab = .remote
         }
@@ -93,6 +94,7 @@ struct RemoteView: View {
     @EnvironmentObject private var car: CarController
     @EnvironmentObject private var locator: CarLocator
     @Binding var showSettings: Bool
+    @State private var confirmTrunk = false
 
     private var ready: Bool { car.link.isUsable && car.pending == nil }
     private var running: Bool { car.status.engineRunning }
@@ -130,6 +132,13 @@ struct RemoteView: View {
             Button("Cancel", role: .cancel) { car.lowBatteryStartWarning = nil }
         } message: {
             Text("The battery reads \(String(format: "%.1f", car.lowBatteryStartWarning ?? 0)) V. The engine may not crank, and trying can drain it further.")
+        }
+        // The trunk can't be closed from the phone, so ask first.
+        .confirmationDialog("Open the trunk of \(car.carName)?", isPresented: $confirmTrunk, titleVisibility: .visible) {
+            Button("Open trunk") { car.perform(.trunk) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("You'll need to close it by hand.")
         }
     }
 
@@ -283,6 +292,11 @@ struct RemoteView: View {
             DockButton(title: "Unlock", symbol: "lock.open.fill", tint: Palette.cool,
                        on: car.status.lock == .unlocked, busy: car.pending == .unlock, enabled: ready) {
                 car.perform(.unlock)
+            }
+            Spacer()
+            DockButton(title: "Trunk", symbol: "car.side.rear.open", tint: Palette.cool,
+                       on: false, busy: car.pending == .trunk, enabled: ready) {
+                confirmTrunk = true
             }
             Spacer()
             DockButton(title: !running && car.defrostOnStart ? "Next start" : "Defrost",

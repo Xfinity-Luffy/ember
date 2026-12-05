@@ -103,6 +103,7 @@ Hold the big power button for one second to "start" the demo car.
  ESP32 GPIO26 ──▶ Relay 2 IN      Relay 2: COM ─ ground,  NO ─ module UNLOCK trigger input
  ESP32 GPIO27 ──▶ Relay 3 IN      Relay 3: COM ─ ground,  NO ─ module REMOTE-START trigger input
  ESP32 GPIO32 ──▶ Relay 4 IN      Relay 4: COM ─ ground,  NO ─ module AUX / rear-defrost input (optional)
+ ESP32 GPIO13 ──▶ Relay 7 IN      Relay 7: COM ─ ground,  NO ─ module TRUNK / liftgate release input (optional)
  Relay board VCC/GND ◀── ESP32 5V / GND
 
  Module "ground-when-running" output ──▶ optocoupler input (with its resistor)

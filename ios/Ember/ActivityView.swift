@@ -104,7 +104,7 @@ struct ShortcutsHelpView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     tip("Siri", "mic.fill",
-                        "Say \"Start my car with Ember\", \"Lock my car with Ember\" or \"Check my car with Ember\". Unlock and Start ask for Face ID first.")
+                        "Say \"Start my car with Ember\", \"Lock my car with Ember\" or \"Check my car with Ember\". Unlock, Start and Open trunk ask for Face ID first.")
                     tip("Schedule a start", "alarm.fill",
                         "Shortcuts app › Automation › New Automation › Time of Day. Pick the time and days, choose Run Immediately, then add Ember's \"Start car\" action.")
                     tip("Widgets", "square.grid.2x2.fill",

@@ -53,6 +53,19 @@ struct StopCarIntent: AppIntent {
     }
 }
 
+struct OpenTrunkIntent: AppIntent {
+    static var title: LocalizedStringResource = "Open trunk"
+    static var description = IntentDescription("Opens the trunk or liftgate. Your iPhone asks for Face ID or your passcode first.")
+    static var openAppWhenRun = false
+    static var authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let r = await CarController.shared.runForShortcut(.trunk, source: .siri)
+        return .result(dialog: "\(r.message)")
+    }
+}
+
 struct HazardsIntent: AppIntent {
     static var title: LocalizedStringResource = "Turn hazard lights on or off"
     static var description = IntentDescription("Hazard lights turn off by themselves after 10 minutes.")
@@ -100,6 +113,10 @@ struct EmberShortcuts: AppShortcutsProvider {
                     phrases: ["Unlock my car with \(.applicationName)",
                               "Unlock the car with \(.applicationName)"],
                     shortTitle: "Unlock car", systemImageName: "lock.open.fill")
+        AppShortcut(intent: OpenTrunkIntent(),
+                    phrases: ["Open my trunk with \(.applicationName)",
+                              "Pop the trunk with \(.applicationName)"],
+                    shortTitle: "Open trunk", systemImageName: "car.side.rear.open")
         AppShortcut(intent: CarStatusIntent(),
                     phrases: ["Check my car with \(.applicationName)",
                               "Is my car locked in \(.applicationName)",

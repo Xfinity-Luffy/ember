@@ -383,6 +383,7 @@ final class CarController: ObservableObject {
         case .alarmAck: return "Alarm warning cleared"
         case .walkAwayOn: return "Walk-away lock is on"
         case .walkAwayOff: return "Walk-away lock is off"
+        case .trunk: return "Trunk opened"
         }
     }
 
