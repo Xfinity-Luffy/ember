@@ -187,8 +187,8 @@ struct VehicleInfo: Equatable {
         }
         // ... then [outside °C×10][cabin °C×10], signed, with flags bit3 / bit4.
         if b.count >= 21 {
-            if b[1] & 0x08 != 0 { outsideCelsius = Double(Int16(bitPattern: u16(17))) / 10 }
-            if b[1] & 0x10 != 0 { cabinCelsius = Double(Int16(bitPattern: u16(19))) / 10 }
+            if b[1] & 0x08 != 0 { outsideCelsius = Double(Int16(bitPattern: UInt16(u16(17)))) / 10 }
+            if b[1] & 0x10 != 0 { cabinCelsius = Double(Int16(bitPattern: UInt16(u16(19)))) / 10 }
         }
     }
 }
