@@ -11,21 +11,40 @@ enum EmberProtocol {
     static let command   = CBUUID(string: "6a4d6a66-0fe9-48ca-878e-238060417a9d")
     static let status    = CBUUID(string: "7bdb2e96-9fcf-4522-b098-7264afa1c44d")
     static let vehicle   = CBUUID(string: "c8877ecc-75f8-4914-a91b-f18cdebf0910")   // optional (newer bridges)
+    static let diag      = CBUUID(string: "5d1f9f4a-3b8e-4c47-9a0e-2a6c1e7d8b31")   // optional: check-engine codes
 
     static let nonceLength = 16
     static let macLength = 16
     private static let domain = Data("EMBR".utf8)
 
     /// Command packet: [cmd][first 16 bytes of HMAC-SHA256(secret, "EMBR" || nonce || cmd)]
-    static func commandPacket(_ command: CarCommand, nonce: Data, secret: SymmetricKey) -> Data {
+    /// A family key adds its slot: [cmd][slot][mac].
+    static func commandPacket(_ command: CarCommand, nonce: Data, secret: SymmetricKey, slot: UInt8? = nil) -> Data {
         var message = domain
         message.append(nonce)
         message.append(command.rawValue)
         let mac = HMAC<SHA256>.authenticationCode(for: message, using: secret)
         var packet = Data([command.rawValue])
+        if let slot { packet.append(slot) }
         packet.append(Data(mac).prefix(macLength))
         return packet
     }
+
+    /// Family key add/remove, owner key only, bound to the challenge (see EmberBridge.ino):
+    /// [op][slot][new key XOR HMAC(owner,"EMBX"||nonce)][HMAC(owner,"EMBK"||nonce||op||slot||those 32)[0..16]]
+    static func keyPacket(_ op: KeyOperation, slot: UInt8, newKey: Data?, nonce: Data, owner: SymmetricKey) -> Data {
+        let stream = Data(HMAC<SHA256>.authenticationCode(for: Data("EMBX".utf8) + nonce, using: owner))
+        let plain = newKey ?? Data(count: 32)
+        var packet = Data([op.rawValue, slot])
+        packet.append(Data(zip(plain, stream).map { $0 ^ $1 }))
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("EMBK".utf8) + nonce + packet, using: owner)
+        packet.append(Data(mac).prefix(macLength))
+        return packet
+    }
+}
+
+enum KeyOperation: UInt8 {
+    case add = 0x10, remove = 0x11
 }
 
 enum CarCommand: UInt8, CaseIterable {
@@ -42,6 +61,8 @@ enum CarCommand: UInt8, CaseIterable {
     case walkAwayOn = 0x0B   // bridge locks the doors after the phone walks away
     case walkAwayOff = 0x0C
     case trunk = 0x0D        // pop the trunk / liftgate
+    case dtcScan = 0x0E      // read check-engine codes
+    case dtcClear = 0x0F     // clear them (owner only)
 
     /// Short name for the activity log.
     var title: String {
@@ -59,6 +80,8 @@ enum CarCommand: UInt8, CaseIterable {
         case .walkAwayOn: return "Walk-away lock on"
         case .walkAwayOff: return "Walk-away lock off"
         case .trunk: return "Open trunk"
+        case .dtcScan: return "Check engine codes"
+        case .dtcClear: return "Clear engine codes"
         }
     }
 
@@ -76,12 +99,14 @@ enum CarCommand: UInt8, CaseIterable {
         case .alarmAck: return "Clearing alarm"
         case .walkAwayOn, .walkAwayOff: return "Updating walk-away lock"
         case .trunk: return "Opening trunk"
+        case .dtcScan: return "Checking"
+        case .dtcClear: return "Clearing codes"
         }
     }
 }
 
 enum CommandResult: UInt8 {
-    case none = 0, ok, badAuth, alreadyRunning, notRunning, lockedOut, badFormat, unsupported
+    case none = 0, ok, badAuth, alreadyRunning, notRunning, lockedOut, badFormat, unsupported, carOff, ownerOnly
 
     var errorMessage: String? {
         switch self {
@@ -92,6 +117,8 @@ enum CommandResult: UInt8 {
         case .lockedOut: return "Too many bad attempts. The bridge is locked for a minute."
         case .badFormat: return "The bridge didn't understand that command."
         case .unsupported: return "That output isn't wired on the bridge."
+        case .carOff: return "Turn the car on first (the engine, or just the ignition)."
+        case .ownerOnly: return "Only the car's owner can do that."
         }
     }
 }
@@ -246,10 +273,50 @@ protocol CarTransport: AnyObject {
     var onError: ((String) -> Void)? { get set }
     var onVehicle: ((VehicleInfo) -> Void)? { get set }
     var onCellular: ((CellularUpdate) -> Void)? { get set }
+    var onDiag: ((DiagReport) -> Void)? { get set }
     func start()
     func stop()
     /// Sends a command and returns once the bridge reports a result.
     func send(_ command: CarCommand) async throws
+    /// Adds or removes a family key (owner key, Bluetooth only).
+    func sendKey(_ op: KeyOperation, slot: UInt8, key: Data?) async throws
+}
+
+extension CarTransport {
+    func sendKey(_ op: KeyOperation, slot: UInt8, key: Data?) async throws {
+        throw CarError.bluetooth("Be next to the car with Bluetooth on to change family access.")
+    }
+}
+
+/// Check-engine results from the bridge (DIAG characteristic, see EmberBridge.ino):
+/// [ver][flags][count][light count][count × 2-byte code]
+struct DiagReport: Equatable {
+    var haveResults = false
+    var lightOn = false
+    var moreThanShown = false
+    var scanning = false
+    var codes: [String] = []
+    var checkedAt: Date?
+
+    init() {}
+
+    init?(packet b: Data) {
+        let b = [UInt8](b)
+        guard b.count >= 4, b[0] == 1 else { return nil }
+        haveResults = b[1] & 0x01 != 0
+        lightOn = b[1] & 0x02 != 0
+        moreThanShown = b[1] & 0x04 != 0
+        scanning = b[1] & 0x08 != 0
+        let n = min(Int(b[2]), (b.count - 4) / 2)
+        codes = (0..<n).map { DiagReport.code(UInt16(b[4 + 2 * $0]) << 8 | UInt16(b[5 + 2 * $0])) }
+        checkedAt = haveResults ? Date() : nil
+    }
+
+    /// 0x0133 -> "P0133". Top 2 bits: P/C/B/U, then four hex digits.
+    static func code(_ raw: UInt16) -> String {
+        let letter = ["P", "C", "B", "U"][Int(raw >> 14)]
+        return letter + String((raw >> 12) & 0x3) + String(format: "%03X", raw & 0x0FFF)
+    }
 }
 
 // MARK: - Cellular (LTE) protocol, shared with EmberLTE.h and server/src/index.js

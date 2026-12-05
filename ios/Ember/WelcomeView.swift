@@ -5,6 +5,7 @@ struct WelcomeView: View {
     @EnvironmentObject private var car: CarController
     @Binding var showSettings: Bool
     @State private var adding = false
+    @State private var receivingInvite = false
 
     var body: some View {
         ZStack {
@@ -57,6 +58,15 @@ struct WelcomeView: View {
                         }
                         .buttonStyle(.plain)
 
+                        Button { receivingInvite = true } label: {
+                            Label("I have an invite", systemImage: "person.2.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .glassCard(20, interactive: true)
+                        }
+                        .buttonStyle(.plain)
+
                         Button { car.addDemoVehicle() } label: {
                             Label("Try the demo car", systemImage: "sparkles")
                                 .font(.subheadline.weight(.semibold))
@@ -90,6 +100,7 @@ struct WelcomeView: View {
             }
         }
         .sheet(isPresented: $adding) { VehicleEditView(original: nil).environmentObject(car) }
+        .sheet(isPresented: $receivingInvite) { ReceiveInviteView().environmentObject(car) }
     }
 
     private func need(_ symbol: String, _ title: String, _ text: String) -> some View {

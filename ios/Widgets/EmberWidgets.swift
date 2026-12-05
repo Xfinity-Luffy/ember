@@ -13,7 +13,14 @@ struct EmberWidgetBundle: WidgetBundle {
         StartWidget()
         LockWidget()
         QuickActionsWidget()
+        StatusWidget()
         RunningLiveActivity()
+        if #available(iOS 18.0, *) {
+            LockControl()
+            UnlockControl()
+            StartControl()
+            TrunkControl()
+        }
     }
 }
 
@@ -213,5 +220,181 @@ struct RunningLiveActivity: Widget {
         return Text(timerInterval: now...max(now, end), countsDown: true)
             .monospacedDigit()
             .multilineTextAlignment(.trailing)
+    }
+}
+
+// MARK: - Status widget (fuel, cabin temperature, locked or not)
+
+struct StatusEntry: TimelineEntry {
+    let date: Date
+    let snapshot: StatusSnapshot?
+    let available: Bool
+}
+
+struct StatusProvider: TimelineProvider {
+    static let sample = StatusSnapshot(name: "Mazda3", type: "hatchback", locked: true, running: false,
+                                       fuelPercent: 62, cabinCelsius: 4, outsideCelsius: -3, batteryVolts: 12.6,
+                                       checkEngine: false, updated: .now.addingTimeInterval(-600))
+    func placeholder(in context: Context) -> StatusEntry { StatusEntry(date: .now, snapshot: Self.sample, available: true) }
+    func getSnapshot(in context: Context, completion: @escaping (StatusEntry) -> Void) {
+        completion(StatusEntry(date: .now, snapshot: StatusStore.load() ?? (context.isPreview ? Self.sample : nil),
+                               available: StatusStore.isAvailable))
+    }
+    func getTimeline(in context: Context, completion: @escaping (Timeline<StatusEntry>) -> Void) {
+        // The app reloads this whenever something changes; the half-hourly refresh just
+        // keeps "updated N min ago" honest.
+        let entry = StatusEntry(date: .now, snapshot: StatusStore.load(), available: StatusStore.isAvailable)
+        completion(Timeline(entries: [entry], policy: .after(.now.addingTimeInterval(30 * 60))))
+    }
+}
+
+struct StatusWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: StatusStore.widgetKind, provider: StatusProvider()) { entry in
+            StatusWidgetView(entry: entry)
+                .widgetURL(EmberLink.url("home"))
+        }
+        .configurationDisplayName("Car status")
+        .description("Fuel, inside temperature and whether the car is locked, as of the last update.")
+        .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular])
+    }
+}
+
+struct StatusWidgetView: View {
+    let entry: StatusEntry
+    @Environment(\.widgetFamily) private var family
+
+    private func temp(_ c: Double?) -> String {
+        guard let c else { return "--" }
+        return Measurement(value: c, unit: UnitTemperature.celsius)
+            .formatted(.measurement(width: .narrow, usage: .weather, numberFormatStyle: .number.precision(.fractionLength(0))))
+    }
+    private func lockText(_ s: StatusSnapshot) -> String {
+        if s.running { return "Running" }
+        switch s.locked { case true?: return "Locked"; case false?: return "Unlocked"; default: return "Unknown" }
+    }
+    private func lockSymbol(_ s: StatusSnapshot) -> String {
+        s.running ? "engine.combustion.fill" : s.locked == false ? "lock.open.fill" : "lock.fill"
+    }
+
+    var body: some View {
+        Group {
+            if let s = entry.snapshot {
+                switch family {
+                case .accessoryRectangular: rectangular(s)
+                case .systemMedium: medium(s)
+                default: small(s)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Image(systemName: "car.side.fill").font(.title3).foregroundStyle(ember)
+                    Text(entry.available ? "Open Ember once to show your car here."
+                                         : "This copy of Ember can't share status with widgets.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+        }
+        .containerBackground(for: .widget) { Color(.systemBackground) }
+    }
+
+    private func small(_ s: StatusSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(s.name).font(.caption.weight(.semibold)).lineLimit(1)
+                Spacer()
+                if s.checkEngine { Image(systemName: "engine.combustion").foregroundStyle(.orange).font(.caption) }
+            }
+            Spacer(minLength: 0)
+            Label(lockText(s), systemImage: lockSymbol(s))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(s.running ? ember : s.locked == false ? .orange : .green)
+            HStack(spacing: 10) {
+                if let f = s.fuelPercent { Label("\(f)%", systemImage: "fuelpump.fill") }
+                if s.cabinCelsius != nil { Label(temp(s.cabinCelsius), systemImage: "thermometer.medium") }
+            }
+            .font(.caption.weight(.medium))
+            .labelStyle(.titleAndIcon)
+            Text("Updated \(s.updated, style: .relative) ago").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        }
+    }
+
+    private func medium(_ s: StatusSnapshot) -> some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(s.name).font(.headline).lineLimit(1)
+                Label(lockText(s), systemImage: lockSymbol(s))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(s.running ? ember : s.locked == false ? .orange : .green)
+                if s.checkEngine {
+                    Label("Check engine", systemImage: "engine.combustion").font(.caption.weight(.semibold)).foregroundStyle(.orange)
+                }
+                Spacer(minLength: 0)
+                Text("Updated \(s.updated, style: .relative) ago").font(.caption2).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
+                GridRow { Image(systemName: "fuelpump.fill").foregroundStyle(ember); Text(s.fuelPercent.map { "\($0)%" } ?? "--") }
+                GridRow { Image(systemName: "thermometer.medium").foregroundStyle(.blue); Text("\(temp(s.cabinCelsius)) in") }
+                GridRow { Image(systemName: "cloud.sun.fill").foregroundStyle(.secondary); Text("\(temp(s.outsideCelsius)) out") }
+                GridRow { Image(systemName: "minus.plus.batteryblock.fill").foregroundStyle(.green); Text(s.batteryVolts.map { String(format: "%.1f V", $0) } ?? "--") }
+            }
+            .font(.subheadline.weight(.medium).monospacedDigit())
+        }
+    }
+
+    private func rectangular(_ s: StatusSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Label(s.name, systemImage: "car.side.fill").font(.caption.weight(.semibold)).lineLimit(1)
+            Text(lockText(s) + (s.fuelPercent.map { " · \($0)% fuel" } ?? "")).font(.caption)
+            if s.cabinCelsius != nil { Text("\(temp(s.cabinCelsius)) inside").font(.caption) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+// MARK: - Control Center and Lock Screen buttons (iOS 18 and later)
+
+@available(iOS 18.0, *)
+struct LockControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "app.ember.remote.control.lock") {
+            ControlWidgetButton(action: EmberControlIntent(action: "lock")) { Label("Lock car", systemImage: "lock.fill") }
+        }
+        .displayName("Lock car")
+        .description("Opens Ember and locks your car.")
+    }
+}
+
+@available(iOS 18.0, *)
+struct UnlockControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "app.ember.remote.control.unlock") {
+            ControlWidgetButton(action: EmberControlIntent(action: "unlock")) { Label("Unlock car", systemImage: "lock.open.fill") }
+        }
+        .displayName("Unlock car")
+        .description("Opens Ember and unlocks your car.")
+    }
+}
+
+@available(iOS 18.0, *)
+struct StartControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "app.ember.remote.control.start") {
+            ControlWidgetButton(action: EmberControlIntent(action: "start")) { Label("Start car", systemImage: "power") }
+        }
+        .displayName("Start car")
+        .description("Opens Ember and starts your car.")
+    }
+}
+
+@available(iOS 18.0, *)
+struct TrunkControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: "app.ember.remote.control.trunk") {
+            ControlWidgetButton(action: EmberControlIntent(action: "trunk")) { Label("Open trunk", systemImage: "car.side.rear.open") }
+        }
+        .displayName("Open trunk")
+        .description("Opens Ember and asks before opening the trunk.")
     }
 }

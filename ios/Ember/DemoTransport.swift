@@ -9,6 +9,10 @@ final class DemoTransport: CarTransport {
     var onError: ((String) -> Void)?
     var onVehicle: ((VehicleInfo) -> Void)?
     var onCellular: ((CellularUpdate) -> Void)?
+    var onDiag: ((DiagReport) -> Void)?
+
+    /// Sample check-engine codes until "cleared".
+    private var demoCodes = ["P0456", "P0128"]
 
     private var status = CarStatus()
     private var ticker: Task<Void, Never>?
@@ -70,12 +74,34 @@ final class DemoTransport: CarTransport {
             status.alarmTriggered = false; result = .ok
         case .walkAwayOn, .walkAwayOff, .trunk:
             result = .ok
+        case .dtcScan:
+            var d = DiagReport()
+            d.haveResults = true
+            d.codes = demoCodes
+            d.lightOn = !demoCodes.isEmpty
+            d.checkedAt = Date()
+            result = .ok
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)   // like a real scan
+                self?.onDiag?(d)
+            }
+        case .dtcClear:
+            demoCodes = []
+            var d = DiagReport()
+            d.haveResults = true
+            d.checkedAt = Date()
+            onDiag?(d)
+            result = .ok
         }
         if command == .unlock { status.alarmTriggered = false }
         status.lastResult = result
         status.sequence &+= 1
         onStatus?(status)
         if result != .ok { throw CarError.rejected(result) }
+    }
+
+    func sendKey(_ op: KeyOperation, slot: UInt8, key: Data?) async throws {
+        try await Task.sleep(nanoseconds: 700_000_000)
     }
 
     func simulateAlarm() {

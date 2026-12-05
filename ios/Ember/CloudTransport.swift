@@ -16,6 +16,7 @@ final class CloudTransport: CarTransport {
     var onError: ((String) -> Void)?
     var onVehicle: ((VehicleInfo) -> Void)?
     var onCellular: ((CellularUpdate) -> Void)?
+    var onDiag: ((DiagReport) -> Void)?
 
     /// Set by AutoTransport while Bluetooth is connected (saves data).
     var paused = false
@@ -177,6 +178,7 @@ final class AutoTransport: CarTransport {
     var onError: ((String) -> Void)?
     var onVehicle: ((VehicleInfo) -> Void)?
     var onCellular: ((CellularUpdate) -> Void)?
+    var onDiag: ((DiagReport) -> Void)?
 
     private let ble: BLETransport
     private let cloud: CloudTransport
@@ -205,6 +207,7 @@ final class AutoTransport: CarTransport {
         ble.onError = { [weak self] e in self?.onError?(e) }
         cloud.onError = { [weak self] e in self?.onError?(e) }
         cloud.onCellular = { [weak self] u in self?.onCellular?(u) }
+        ble.onDiag = { [weak self] d in self?.onDiag?(d) }
     }
 
     private func publishLink() {
@@ -224,5 +227,9 @@ final class AutoTransport: CarTransport {
 
     func send(_ command: CarCommand) async throws {
         if nearby { try await ble.send(command) } else { try await cloud.send(command) }
+    }
+
+    func sendKey(_ op: KeyOperation, slot: UInt8, key: Data?) async throws {
+        try await ble.sendKey(op, slot: slot, key: key)
     }
 }

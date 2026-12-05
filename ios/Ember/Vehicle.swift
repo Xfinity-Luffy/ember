@@ -15,8 +15,20 @@ struct Vehicle: Codable, Identifiable, Equatable {
     var color: VehicleColor = .silver
     var connection: ConnectionMode = .bluetooth
     var type: VehicleType = .car
+    /// Set when this phone has a family key for someone else's car: its slot on the
+    /// bridge, the owner's car ID (to find the right bridge) and the pairing passkey.
+    var familySlot: Int?
+    var bridgeIdHex: String?
+    var bridgePasskey: String?
+    /// The owner's list of family members who have their own key for this car.
+    var family: [FamilyMember] = []
+    /// Maintenance items and when they're next due.
+    var maintenance: [MaintenanceItem] = MaintenanceItem.defaults
 
     static let maxCount = 4
+
+    /// True if this phone uses a family key (not the owner's).
+    var isFamilyKey: Bool { familySlot != nil }
 
     /// "2021 Mazda Mazda3" (empty if unknown).
     var description: String {
@@ -30,6 +42,7 @@ struct Vehicle: Codable, Identifiable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, vin, year, make, model, trim, body, plate, color, connection, type
+        case familySlot, bridgeIdHex, bridgePasskey, family, maintenance
     }
 }
 
@@ -50,6 +63,55 @@ extension Vehicle {
         connection = (try? c.decodeIfPresent(ConnectionMode.self, forKey: .connection)) ?? .bluetooth
         type = (try? c.decodeIfPresent(VehicleType.self, forKey: .type))
             ?? VehicleType.guess(body: body, model: model)
+        familySlot = try? c.decodeIfPresent(Int.self, forKey: .familySlot)
+        bridgeIdHex = try? c.decodeIfPresent(String.self, forKey: .bridgeIdHex)
+        bridgePasskey = try? c.decodeIfPresent(String.self, forKey: .bridgePasskey)
+        family = (try? c.decodeIfPresent([FamilyMember].self, forKey: .family)) ?? []
+        maintenance = (try? c.decodeIfPresent([MaintenanceItem].self, forKey: .maintenance)) ?? MaintenanceItem.defaults
+    }
+}
+
+/// Someone the owner gave their own key to (the key itself is only on their phone and the bridge).
+struct FamilyMember: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var name: String
+    var slot: Int
+    var added = Date()
+}
+
+/// What a family invite QR code carries:
+/// EMBER-FAMILY:<slot>:<car ID, 16 hex>:<key, 64 hex>:<passkey or empty>:<car name, %-encoded>
+struct FamilyInvite: Equatable {
+    var slot: Int
+    var bridgeIdHex: String
+    var keyHex: String
+    var passkey: String
+    var carName: String
+
+    static let prefix = "EMBER-FAMILY:"
+
+    var text: String {
+        let name = carName.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        return "\(Self.prefix)\(slot):\(bridgeIdHex):\(keyHex):\(passkey):\(name)"
+    }
+
+    init(slot: Int, bridgeIdHex: String, keyHex: String, passkey: String, carName: String) {
+        self.slot = slot; self.bridgeIdHex = bridgeIdHex; self.keyHex = keyHex
+        self.passkey = passkey; self.carName = carName
+    }
+
+    init?(text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.uppercased().hasPrefix(Self.prefix) else { return nil }
+        let parts = t.dropFirst(Self.prefix.count).split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count >= 3, let slot = Int(parts[0]), (0..<4).contains(slot),
+              parts[1].count == 16, Data(hexString: parts[1]) != nil,
+              SecretStore.parseHex(parts[2]) != nil else { return nil }
+        self.slot = slot
+        bridgeIdHex = parts[1].lowercased()
+        keyHex = parts[2].lowercased()
+        passkey = parts.count > 3 ? parts[3].filter(\.isNumber) : ""
+        carName = parts.count > 4 ? (parts[4].removingPercentEncoding ?? "") : ""
     }
 }
 

@@ -23,6 +23,8 @@ struct VehicleView: View {
                                     cabin: car.vehicle.cabinCelsius, running: car.status.engineRunning)
                         .task { await car.refreshWeather() }
                     BatteryCard(volts: car.vehicle.batteryVolts, running: car.status.engineRunning)
+                    DiagnosticsCard()
+                    MaintenanceCard(showList: $car.showingMaintenance)
                     TireCard(psi: car.vehicle.tiresPSI,
                              ageMinutes: car.vehicle.tiresAgeMinutes,
                              hazards: car.status.hazardsOn,
@@ -41,6 +43,7 @@ struct VehicleView: View {
         }
         .animation(.easeInOut(duration: 0.3), value: car.vehicle)
         .sheet(item: $editing) { v in VehicleEditView(original: v).environmentObject(car) }
+        .sheet(isPresented: $car.showingMaintenance) { MaintenanceView().environmentObject(car) }
     }
 
     private var header: some View {

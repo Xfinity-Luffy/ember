@@ -3,6 +3,7 @@ import UIKit
 import CryptoKit
 import LocalAuthentication
 import CoreLocation
+import WidgetKit
 
 struct Banner: Identifiable, Equatable {
     enum Kind { case success, error, info }
@@ -57,7 +58,21 @@ final class CarController: ObservableObject {
     /// Outside temperature from the weather near the car, used when the car's own
     /// sensor isn't reporting (the car is off).
     @Published private(set) var weatherCelsius: Double?
-    private var weatherFetchedAt: Date?
+    /// Weather is looked up near each vehicle's own spot, and remembered per vehicle.
+    private var weatherCache: [UUID: (celsius: Double, at: Date)] = [:]
+
+    /// Check-engine results from the last scan.
+    @Published private(set) var diag = DiagReport()
+    /// Home shows "Open the trunk?" when this is set (from the button, a widget or Control Center).
+    @Published var confirmTrunk = false
+    /// A link to open (from a tapped reminder or a Control Center button).
+    @Published var pendingLink: URL?
+    /// Running parking timer, if any.
+    @Published private(set) var parkingTimer: ParkingTimer? = ParkingTimer.load()
+    /// Shows the maintenance list (also from a tapped reminder).
+    @Published var showingMaintenance = false
+    /// Adding or removing a family key right now.
+    @Published private(set) var familyBusy = false
 
     /// Set when a start was asked for while the battery is low; Home shows a confirmation.
     @Published var lowBatteryStartWarning: Double?
@@ -91,7 +106,7 @@ final class CarController: ObservableObject {
     }
     /// Bluetooth / Cellular / Automatic, per vehicle.
     var connectionMode: ConnectionMode {
-        get { selectedVehicle.connection }
+        get { selectedVehicle.isFamilyKey ? .bluetooth : selectedVehicle.connection }
         set {
             guard newValue != selectedVehicle.connection else { return }
             updateSelected { $0.connection = newValue }
@@ -178,7 +193,9 @@ final class CarController: ObservableObject {
     private func defrostAfterStartIfWanted() async {
         var coldText: String?
         if !defrostOnStart {
-            guard defrostWhenCold, let c = await OutsideTemperature.celsius(), c <= 1 else { return }
+            guard defrostWhenCold else { return }
+            await refreshWeather()
+            guard let c = outsideCelsius, c <= 1 else { return }
             coldText = OutsideTemperature.text(c)
         }
         var waited = 0
@@ -223,10 +240,24 @@ final class CarController: ObservableObject {
 
     /// Fetches the weather near the car at most every 15 minutes.
     func refreshWeather() async {
-        if let at = weatherFetchedAt, Date().timeIntervalSince(at) < 15 * 60 { return }
-        guard let c = await OutsideTemperature.celsius() else { return }
-        weatherCelsius = c
-        weatherFetchedAt = Date()
+        let id = selectedVehicle.id
+        if let cached = weatherCache[id] {
+            weatherCelsius = cached.celsius
+            if Date().timeIntervalSince(cached.at) < 15 * 60 { return }
+        } else {
+            weatherCelsius = nil   // never show another car's weather
+        }
+        guard let spot = savedSpot(of: selectedVehicle) ?? OutsideTemperature.phoneCoordinate,
+              let c = await OutsideTemperature.celsius(at: spot) else { return }
+        weatherCache[id] = (c, Date())
+        if selectedVehicle.id == id { weatherCelsius = c }
+    }
+
+    /// Where this phone last saw a vehicle parked.
+    func savedSpot(of v: Vehicle) -> CLLocationCoordinate2D? {
+        guard let data = UserDefaults.standard.data(forKey: v.spotKey),
+              let spot = try? JSONDecoder().decode(CarLocator.CarSpot.self, from: data) else { return nil }
+        return spot.coordinate
     }
 
     /// A one-line summary for "What's my car's status?".
@@ -384,7 +415,196 @@ final class CarController: ObservableObject {
         case .walkAwayOn: return "Walk-away lock is on"
         case .walkAwayOff: return "Walk-away lock is off"
         case .trunk: return "Trunk opened"
+        case .dtcScan: return "Checking for codes"
+        case .dtcClear: return "Check-engine codes cleared"
         }
+    }
+
+
+    // MARK: Check-engine codes
+
+    /// Asks the bridge to read the codes; results arrive a couple of seconds later.
+    func scanCodes() {
+        guard pending == nil else { return }
+        guard link != .cellular else {
+            show("Checking codes needs Bluetooth. Be next to the car with it turned on.", kind: .info)
+            return
+        }
+        diag.scanning = true
+        Task {
+            let ok = await run(.dtcScan)
+            if !ok { diag.scanning = false }   // e.g. the car is off
+            // Safety net if the results never arrive.
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            if diag.scanning { diag.scanning = false }
+        }
+    }
+
+    /// Clears the codes and turns off the check-engine light (owner only).
+    func clearCodes() {
+        guard pending == nil else { return }
+        Task {
+            guard await run(.dtcClear) else { return }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)   // then check that they stayed cleared
+            if pending == nil { scanCodes() }
+        }
+    }
+
+    // MARK: Family access
+
+    /// Gives someone their own key for this car. Returns the invite to share, or an error.
+    func addFamilyMember(name: String, passkey: String) async -> Result<FamilyInvite, FamilyError> {
+        let v = selectedVehicle
+        guard !v.isFamilyKey else { return .failure(.message("Only the car's owner can share access.")) }
+        guard let transport, link.isUsable else { return .failure(.message("Be next to the car with Bluetooth on, then try again.")) }
+        let used = Set(v.family.map(\.slot))
+        guard let slot = (0..<4).first(where: { !used.contains($0) }) else {
+            return .failure(.message("All 4 family keys are in use. Remove one first."))
+        }
+        var newKey = Data(count: 32)
+        guard newKey.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }) == errSecSuccess else {
+            return .failure(.message("Couldn't make a new key. Try again."))
+        }
+        let owner = SecretStore.load(account: v.keychainAccount).map { SymmetricKey(data: $0) }
+        let bridgeId = owner.map { EmberCloud.ids(key: $0).carId } ?? String(repeating: "0", count: 16)
+        familyBusy = true
+        defer { familyBusy = false }
+        do {
+            try await transport.sendKey(.add, slot: UInt8(slot), key: newKey)
+        } catch {
+            return .failure(.message(error.localizedDescription))
+        }
+        let digits = passkey.filter(\.isNumber)
+        updateSelected {
+            $0.family.append(FamilyMember(name: name.isEmpty ? "Family member" : name, slot: slot))
+            if !digits.isEmpty { $0.bridgePasskey = digits }
+        }
+        ActivityLog.shared.add(ActivityEntry(date: Date(), vehicle: v.name, action: "Shared access",
+                                             succeeded: true, detail: name, source: .app))
+        return .success(FamilyInvite(slot: slot, bridgeIdHex: bridgeId, keyHex: newKey.hex,
+                                     passkey: digits, carName: v.name))
+    }
+
+    /// Turns off someone's key. Their phone stops working with this car right away.
+    func removeFamilyMember(_ member: FamilyMember) async -> String? {
+        guard let transport, link.isUsable else { return "Be next to the car with Bluetooth on, then try again." }
+        familyBusy = true
+        defer { familyBusy = false }
+        do {
+            try await transport.sendKey(.remove, slot: UInt8(member.slot), key: nil)
+        } catch {
+            return error.localizedDescription
+        }
+        updateSelected { $0.family.removeAll { $0.id == member.id } }
+        ActivityLog.shared.add(ActivityEntry(date: Date(), vehicle: carName, action: "Removed access",
+                                             succeeded: true, detail: member.name, source: .app))
+        return nil
+    }
+
+    /// Adds a car from a family invite (someone else's car, using your own key).
+    func addFamilyVehicle(_ invite: FamilyInvite) -> String? {
+        guard canAddVehicle else { return "You can add up to \(Vehicle.maxCount) vehicles." }
+        var v = Vehicle(name: invite.carName.isEmpty ? "Family car" : invite.carName)
+        v.familySlot = invite.slot
+        v.bridgeIdHex = invite.bridgeIdHex
+        v.bridgePasskey = invite.passkey.isEmpty ? nil : invite.passkey
+        v.connection = .bluetooth
+        if demoMode { demoMode = false }   // a real key: talk to the real car
+        let error = addVehicle(v, keyHex: invite.keyHex)
+        if error == nil {
+            show(invite.passkey.isEmpty ? "Added. Go to the car to pair."
+                                        : "Added. At the car, enter passkey \(invite.passkey) when your iPhone asks.",
+                 kind: .success)
+        }
+        return error
+    }
+
+    /// Puts a family invite's key on the vehicle being edited in Settings.
+    func applyFamilyInvite(_ invite: FamilyInvite) {
+        guard let data = SecretStore.parseHex(invite.keyHex),
+              SecretStore.save(data, account: selectedVehicle.keychainAccount) else { return }
+        updateSelected {
+            $0.familySlot = invite.slot
+            $0.bridgeIdHex = invite.bridgeIdHex
+            $0.bridgePasskey = invite.passkey.isEmpty ? nil : invite.passkey
+            $0.connection = .bluetooth
+        }
+        hasKey = true
+        rebuildTransport()
+    }
+
+    enum FamilyError: Error { case message(String) }
+
+    // MARK: Maintenance
+
+    func updateMaintenance(_ item: MaintenanceItem) {
+        updateSelected { v in
+            if let i = v.maintenance.firstIndex(where: { $0.id == item.id }) { v.maintenance[i] = item } else { v.maintenance.append(item) }
+        }
+        rescheduleMaintenance()
+    }
+
+    func deleteMaintenance(_ item: MaintenanceItem) {
+        updateSelected { $0.maintenance.removeAll { $0.id == item.id } }
+        rescheduleMaintenance()
+    }
+
+    func rescheduleMaintenance() {
+        let all = vehicles
+        Task { await Reminders.scheduleMaintenance(for: all) }
+    }
+
+    // MARK: Parking timer
+
+    func startParking(ends: Date, remind: Set<Int>, spot: CLLocationCoordinate2D?, place: String?) {
+        let t = ParkingTimer(vehicleName: carName, ends: ends, remindMinutesBefore: remind.sorted(),
+                             latitude: spot?.latitude, longitude: spot?.longitude, place: place)
+        parkingTimer = t
+        ParkingTimer.save(t)
+        Task {
+            if await Reminders.ensureAllowed() {
+                await Reminders.schedule(t)
+            } else {
+                show("Turn on notifications for Ember in iPhone Settings to get parking reminders.", kind: .info)
+            }
+        }
+    }
+
+    func addParkingTime(minutes: Int) {
+        guard var t = parkingTimer else { return }
+        t.ends = max(t.ends, Date()).addingTimeInterval(TimeInterval(minutes * 60))
+        parkingTimer = t
+        ParkingTimer.save(t)
+        Task { await Reminders.schedule(t) }
+    }
+
+    func stopParking() {
+        parkingTimer = nil
+        ParkingTimer.save(nil)
+        Reminders.cancelParking()
+    }
+
+    // MARK: Status widget
+
+    private var lastSnapshot: StatusSnapshot?
+
+    /// Shares the latest status with the Home Screen widget. Only reloads the widget
+    /// when something it shows has changed (not on every countdown tick).
+    private func publishStatusSnapshot() {
+        guard hasVehicles, !demoMode, link.isUsable else { return }
+        let s = StatusSnapshot(name: carName, type: selectedVehicle.type.rawValue,
+                               locked: status.lock == .unknown ? nil : status.lock == .locked,
+                               running: status.engineRunning, fuelPercent: vehicle.fuelPercent,
+                               cabinCelsius: vehicle.cabinCelsius.map { ($0 * 2).rounded() / 2 },
+                               outsideCelsius: outsideCelsius.map { $0.rounded() },
+                               batteryVolts: vehicle.batteryVolts.map { ($0 * 10).rounded() / 10 },
+                               checkEngine: diag.lightOn || !diag.codes.isEmpty, updated: Date())
+        var same = s
+        same.updated = lastSnapshot?.updated ?? s.updated
+        if let last = lastSnapshot, last == same, Date().timeIntervalSince(last.updated) < 15 * 60 { return }
+        lastSnapshot = s
+        StatusStore.save(s)
+        WidgetCenter.shared.reloadTimelines(ofKind: StatusStore.widgetKind)
     }
 
     // MARK: Bridge key
@@ -565,15 +785,18 @@ final class CarController: ObservableObject {
         }
         let current = selectedVehicle
         let key = { SecretStore.load(account: current.keychainAccount).map { SymmetricKey(data: $0) } }
+        // A family key works over Bluetooth only, and needs the owner's car ID to find the bridge.
+        let slot = current.familySlot.map { UInt8($0) }
+        let bridgeId = current.bridgeIdHex.flatMap { Data(hexString: $0) }
+        let ble = { BLETransport(secret: key, peripheralKey: current.peripheralKey, familySlot: slot, bridgeId: bridgeId) }
         let t: CarTransport
         if demoMode {
             t = DemoTransport()
         } else {
             switch connectionMode {
-            case .bluetooth: t = BLETransport(secret: key, peripheralKey: current.peripheralKey)
+            case .bluetooth: t = ble()
             case .cellular: t = CloudTransport(host: relayHost, key: key)
-            case .automatic: t = AutoTransport(ble: BLETransport(secret: key, peripheralKey: current.peripheralKey),
-                                               cloud: CloudTransport(host: relayHost, key: key))
+            case .automatic: t = AutoTransport(ble: ble(), cloud: CloudTransport(host: relayHost, key: key))
             }
         }
         t.onLinkChange = { [weak self] new in
@@ -597,13 +820,30 @@ final class CarController: ObservableObject {
             }
             self.status = new
             RunningActivity.update(name: self.carName, type: self.selectedVehicle.type, status: new)
+            self.publishStatusSnapshot()
         }
         t.onError = { [weak self] in self?.show($0, kind: .error) }
-        t.onVehicle = { [weak self] in self?.vehicle = $0 }
+        t.onVehicle = { [weak self] in self?.vehicle = $0; self?.publishStatusSnapshot() }
         t.onCellular = { [weak self] in self?.cellular = $0 }
+        t.onDiag = { [weak self] new in
+            guard let self else { return }
+            var d = new
+            // A re-read of the same results keeps its original time.
+            if d.haveResults, !self.diag.scanning, self.diag.haveResults, d.codes == self.diag.codes {
+                d.checkedAt = self.diag.checkedAt ?? d.checkedAt
+            }
+            if self.diag.scanning, !d.scanning, d.haveResults {
+                self.show(d.codes.isEmpty ? "No check-engine codes. All clear."
+                                          : "Found \(d.codes.count) code\(d.codes.count == 1 ? "" : "s"). See the Vehicle tab.",
+                          kind: d.codes.isEmpty ? .success : .info)
+            }
+            self.diag = d
+            self.publishStatusSnapshot()
+        }
         transport = t
         status = CarStatus()
         vehicle = VehicleInfo()
+        diag = DiagReport()
         cellular = nil
         link = demoMode ? .demo : (connectionMode == .cellular ? .cellularWaiting : .searching)
         t.start()

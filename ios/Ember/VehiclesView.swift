@@ -349,11 +349,29 @@ struct VehicleEditView: View {
                 }
                 .padding(.top, 2)
             }
-            .sheet(isPresented: $scanningKey) { KeyScannerSheet { keyText = $0 } }
+            .sheet(isPresented: $scanningKey) {
+                KeyScannerSheet(onKey: { keyText = $0 }, onInvite: { applyInvite($0) })
+            }
         }
     }
 
+    /// A family invite: someone else's car, with this phone's own key.
+    private func applyInvite(_ i: FamilyInvite) {
+        keyText = i.keyHex
+        draft.familySlot = i.slot
+        draft.bridgeIdHex = i.bridgeIdHex
+        draft.bridgePasskey = i.passkey.isEmpty ? nil : i.passkey
+        draft.connection = .bluetooth
+        if !i.carName.isEmpty, draft.name.trimmingCharacters(in: .whitespaces).isEmpty || isNew { draft.name = i.carName }
+    }
+
     private func save() {
+        if let invite = FamilyInvite(text: keyText) {
+            applyInvite(invite)
+        } else if SecretStore.parseHex(keyText.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
+            draft.familySlot = nil       // an owner key replaces any family key
+            draft.bridgeIdHex = nil
+        }
         draft.name = draft.name.trimmingCharacters(in: .whitespaces)
         draft.vin = vinClean
         draft.plate = draft.plate.uppercased().trimmingCharacters(in: .whitespaces)

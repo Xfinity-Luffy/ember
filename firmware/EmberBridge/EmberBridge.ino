@@ -11,6 +11,9 @@
 //       keyed with a 32-byte secret only the bridge and your phone know.
 //       A pairing alone cannot send commands, and recorded commands
 //       cannot be replayed.
+//  Family access: the owner can add up to 4 extra keys (one per family
+//  member's phone) and remove any of them later. They are kept in flash
+//  and can't manage keys or clear check-engine codes.
 //
 //  Requires:  Arduino-ESP32 core (2.x or 3.x) + library "NimBLE-Arduino" 2.x
 //  Board:     any ESP32 dev board (ESP32-WROOM-32 tested target)
@@ -21,6 +24,7 @@
 #include "esp_random.h"
 #include "driver/twai.h"
 #include <math.h>
+#include <Preferences.h>
 #include "config.h"
 
 // ---- Protocol (must match CarProtocol.swift) ------------------------------
@@ -29,6 +33,7 @@ static const char* CHALLENGE_UUID = "19761279-973c-47a5-8d3d-08d03f22677c";
 static const char* COMMAND_UUID   = "6a4d6a66-0fe9-48ca-878e-238060417a9d";
 static const char* STATUS_UUID    = "7bdb2e96-9fcf-4522-b098-7264afa1c44d";
 static const char* VEHICLE_UUID   = "c8877ecc-75f8-4914-a91b-f18cdebf0910";
+static const char* DIAG_UUID      = "5d1f9f4a-3b8e-4c47-9a0e-2a6c1e7d8b31";
 
 enum Command : uint8_t {
   CMD_LOCK   = 0x01,
@@ -44,6 +49,10 @@ enum Command : uint8_t {
   CMD_WALKAWAY_ON  = 0x0B,  // lock automatically after the phone walks away
   CMD_WALKAWAY_OFF = 0x0C,
   CMD_TRUNK        = 0x0D,  // pop the trunk / liftgate
+  CMD_DTC_SCAN     = 0x0E,  // read check-engine codes (car must be on)
+  CMD_DTC_CLEAR    = 0x0F,  // clear them (owner only)
+  CMD_KEY_ADD      = 0x10,  // owner only: [0x10][slot][key XOR stream 32][mac16]
+  CMD_KEY_REMOVE   = 0x11,  // owner only: [0x11][slot][32 zero bytes][mac16]
 };
 
 enum Result : uint8_t {
@@ -55,6 +64,8 @@ enum Result : uint8_t {
   RES_LOCKED_OUT      = 5,
   RES_BAD_FORMAT      = 6,
   RES_UNSUPPORTED     = 7,
+  RES_CAR_OFF         = 8,   // needs the car on (ignition or engine)
+  RES_OWNER_ONLY      = 9,   // a family key tried an owner-only action
 };
 
 // Status flags (byte 1 of the status packet)
@@ -71,18 +82,36 @@ static const size_t  STATUS_LEN        = 10;
 static const size_t NONCE_LEN = 16;
 static const size_t MAC_LEN   = 16;   // truncated HMAC-SHA256
 static const uint8_t DOMAIN[4] = {'E', 'M', 'B', 'R'};
+static const size_t  KEY_OP_LEN = 1 + 1 + 32 + MAC_LEN;   // key management packet
+static const uint8_t GUEST_SLOTS = 4;
+static const uint8_t OWNER = 0xFF;                       // "slot" of the owner key
 
 // ---- State ----------------------------------------------------------------
 // preResult != RES_NONE => reject without acting. fromLte/nonce: came over cellular; report result back.
-struct QueuedCommand { uint8_t cmd; uint8_t preResult; uint8_t fromLte; uint8_t nonce[8]; };
+// slot: OWNER or the family key slot that signed it. key: new family key (CMD_KEY_ADD).
+// (Plain struct so it also builds with older C++ settings; newQueued() fills in the defaults.)
+struct QueuedCommand { uint8_t cmd; uint8_t preResult; uint8_t fromLte; uint8_t nonce[8];
+                       uint8_t slot; uint8_t keySlot; uint8_t key[32]; };
+
+static QueuedCommand newQueued() {
+  QueuedCommand q;
+  memset(&q, 0, sizeof(q));
+  q.preResult = RES_NONE;
+  q.slot = OWNER;
+  return q;
+}
 
 static uint8_t  secretKey[32];
+static uint8_t  guestKeys[GUEST_SLOTS][32];
+static uint8_t  guestUsed = 0;            // bit n = slot n holds a key
+static Preferences prefs;
 static uint8_t  nonce[NONCE_LEN];
 static QueueHandle_t cmdQueue;
 
 static NimBLECharacteristic* challengeChar = nullptr;
 static NimBLECharacteristic* statusChar    = nullptr;
 static NimBLECharacteristic* vehicleChar   = nullptr;
+static NimBLECharacteristic* diagChar      = nullptr;
 
 static volatile uint8_t  badAuthCount = 0;
 static volatile uint32_t lockoutUntilMs = 0;
@@ -129,17 +158,68 @@ static void newChallenge() {
   if (challengeChar) challengeChar->setValue(nonce, NONCE_LEN);
 }
 
-// MAC = first 16 bytes of HMAC-SHA256(secret, "EMBR" || nonce || cmd)
-static bool computeMac(uint8_t cmd, const uint8_t* forNonce, uint8_t* macOut) {
+static bool hmacFull(const uint8_t* key, const uint8_t* msg, size_t n, uint8_t* out32) {
+  const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  return mbedtls_md_hmac(info, key, 32, msg, n, out32) == 0;
+}
+
+// MAC = first 16 bytes of HMAC-SHA256(key, "EMBR" || nonce || cmd). key = owner or a family key.
+static bool computeMac(uint8_t cmd, const uint8_t* forNonce, uint8_t* macOut, const uint8_t* key = secretKey) {
   uint8_t msg[sizeof(DOMAIN) + NONCE_LEN + 1];
   memcpy(msg, DOMAIN, sizeof(DOMAIN));
   memcpy(msg + sizeof(DOMAIN), forNonce, NONCE_LEN);
   msg[sizeof(DOMAIN) + NONCE_LEN] = cmd;
   uint8_t full[32];
-  const mbedtls_md_info_t* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-  if (mbedtls_md_hmac(info, secretKey, sizeof(secretKey), msg, sizeof(msg), full) != 0) return false;
+  if (!hmacFull(key, msg, sizeof(msg), full)) return false;
   memcpy(macOut, full, MAC_LEN);
   return true;
+}
+
+// ---- Family keys ----------------------------------------------------------
+// Key management packet (owner key only), bound to the current challenge:
+//   [op][slot][32 bytes][mac16]
+//   bytes = new key XOR HMAC(owner, "EMBX" || nonce)       (so it never crosses the air in the clear)
+//   mac   = HMAC(owner, "EMBK" || nonce || op || slot || bytes)[0..16]
+static bool keyOpMac(const uint8_t* forNonce, const uint8_t* pkt, uint8_t* macOut) {
+  uint8_t msg[4 + NONCE_LEN + 34];
+  memcpy(msg, "EMBK", 4);
+  memcpy(msg + 4, forNonce, NONCE_LEN);
+  memcpy(msg + 4 + NONCE_LEN, pkt, 34);
+  uint8_t full[32];
+  if (!hmacFull(secretKey, msg, sizeof(msg), full)) return false;
+  memcpy(macOut, full, MAC_LEN);
+  return true;
+}
+
+static void keyStream(const uint8_t* forNonce, uint8_t* out32) {
+  uint8_t msg[4 + NONCE_LEN];
+  memcpy(msg, "EMBX", 4);
+  memcpy(msg + 4, forNonce, NONCE_LEN);
+  hmacFull(secretKey, msg, sizeof(msg), out32);
+}
+
+static void slotName(uint8_t slot, char* out) { snprintf(out, 8, "guest%u", slot); }
+
+static void loadGuestKeys() {
+  prefs.begin("ember", false);
+  guestUsed = 0;
+  for (uint8_t s = 0; s < GUEST_SLOTS; s++) {
+    char name[8]; slotName(s, name);
+    if (prefs.getBytes(name, guestKeys[s], 32) == 32) guestUsed |= (1 << s);
+  }
+}
+
+static void storeGuestKey(uint8_t slot, const uint8_t* key) {
+  char name[8]; slotName(slot, name);
+  if (key) {
+    memcpy(guestKeys[slot], key, 32);
+    prefs.putBytes(name, key, 32);
+    guestUsed |= (1 << slot);
+  } else {
+    memset(guestKeys[slot], 0, 32);
+    prefs.remove(name);
+    guestUsed &= ~(1 << slot);
+  }
 }
 
 static bool constantTimeEqual(const uint8_t* a, const uint8_t* b, size_t n) {
@@ -367,10 +447,15 @@ static void publishVehicle(bool force) {
 //   mode 01 PID 2F (fuel level):             [len][0x41][0x2F][A]    -> A*100/255 %
 //   mode 01 PID 42 (control module voltage): [len][0x41][0x42][A][B] -> (A*256+B) mV
 //   mode 01 PID 46 (outside air temperature): [len][0x41][0x46][A]    -> A-40 °C
+static void dtcFrame(uint32_t id, const uint8_t* d, uint8_t len);
+static void milStatus(uint8_t a);
+
 static bool handleObdFrame(uint32_t id, const uint8_t* d, uint8_t len) {
   lastBusFrameMs = millis();
-  if (id < 0x7E8 || id > 0x7EF || len < 4) return false;
-  if (d[1] != 0x41) return false;
+  if (id < 0x7E8 || id > 0x7EF || len < 2) return false;
+  dtcFrame(id, d, len);                    // check-engine code answers (modes 03 / 04)
+  if (len < 4 || d[1] != 0x41) return false;
+  if (d[2] == 0x01) { milStatus(d[3]); return false; }   // check-engine light + code count
   if (d[2] == 0x2F) {
     fuelPercent = (int16_t)((d[3] * 100 + 127) / 255);
     fuelReadMs = millis();
@@ -413,6 +498,8 @@ static void obdSetup() {
 #endif
 }
 
+static void dtcTick();
+
 static void obdLoop() {
 #if OBD_ENABLED
   if (!obdReady) return;
@@ -427,6 +514,7 @@ static void obdLoop() {
     if (st.state == TWAI_STATE_BUS_OFF) { twai_initiate_recovery(); return; }  // e.g. asked while nothing answered
     if (st.state == TWAI_STATE_STOPPED) { twai_start(); return; }              // recovery finished
   }
+  dtcTick();
   if (carAwake() && millis() - lastFuelAskMs >= (uint32_t)FUEL_POLL_SECONDS * 1000UL) {
     lastFuelAskMs = millis();
     twai_message_t q = {};
@@ -442,6 +530,142 @@ static void obdLoop() {
     twai_transmit(&q, 0);
   }
 #endif
+}
+
+// ---- Check-engine codes -------------------------------------------------------
+//  Scan: mode 01 PID 01 (light on? how many codes) + mode 03 (stored codes) to
+//  every engine-side module. Answers longer than one CAN frame use ISO-TP: we
+//  send a "go ahead" flow-control frame and collect the rest.
+//  Diag packet (DIAG characteristic, notify):
+//    [ver=1][flags][count][light count][count × code, 2 bytes big-endian]
+//    flags: bit0 have results, bit1 check-engine light on, bit2 more than 16 codes,
+//           bit3 scanning now
+//  A code's 2 bytes are the standard OBD-II form: top 2 bits = P/C/B/U, rest = digits.
+static const uint8_t DTC_MAX = 16;
+static const size_t  DIAG_LEN = 4 + DTC_MAX * 2;
+static uint16_t dtcCodes[DTC_MAX];
+static uint8_t  dtcCount = 0;
+static bool     dtcHave = false, dtcTruncated = false, dtcScanning = false, milOn = false;
+static uint8_t  milCount = 0;
+static uint32_t dtcScanEndMs = 0;
+static uint8_t  lastDiagSent[DIAG_LEN] = {0xEE};
+// One multi-frame answer at a time (enough: modules answer one after another).
+static struct { bool active; uint32_t id; uint16_t total, have; uint8_t buf[2 + DTC_MAX * 2 + 8]; uint8_t seq; } tp = {};
+
+static void obdSend(uint32_t id, const uint8_t* d8) {
+#if OBD_ENABLED
+  twai_message_t m = {};
+  m.identifier = id;
+  m.data_length_code = 8;
+  memcpy(m.data, d8, 8);
+  twai_transmit(&m, 0);
+#endif
+}
+
+static void publishDiag(bool force) {
+  if (!diagChar) return;
+  uint8_t p[DIAG_LEN];
+  memset(p, 0, sizeof(p));
+  p[0] = 1;
+  p[1] = (dtcHave ? 0x01 : 0) | (milOn ? 0x02 : 0) | (dtcTruncated ? 0x04 : 0) | (dtcScanning ? 0x08 : 0);
+  p[2] = dtcCount;
+  p[3] = milCount;
+  for (uint8_t i = 0; i < dtcCount; i++) { p[4 + 2 * i] = dtcCodes[i] >> 8; p[5 + 2 * i] = dtcCodes[i] & 0xFF; }
+  size_t n = 4 + dtcCount * 2;
+  if (!force && memcmp(p, lastDiagSent, DIAG_LEN) == 0) return;
+  memcpy(lastDiagSent, p, DIAG_LEN);
+  diagChar->setValue(p, n);
+  if (NimBLEDevice::getServer()->getConnectedCount() > 0) diagChar->notify();
+}
+
+static void addCodes(const uint8_t* p, uint16_t n) {     // p = pairs of bytes
+  for (uint16_t i = 0; i + 1 < n; i += 2) {
+    uint16_t c = ((uint16_t)p[i] << 8) | p[i + 1];
+    if (c == 0) continue;                                 // padding
+    bool dup = false;
+    for (uint8_t j = 0; j < dtcCount; j++) if (dtcCodes[j] == c) dup = true;
+    if (dup) continue;
+    if (dtcCount < DTC_MAX) dtcCodes[dtcCount++] = c; else dtcTruncated = true;
+  }
+}
+
+// payload = [0x43][count][codes...]
+static void mode03Answer(const uint8_t* pl, uint16_t n) {
+  if (!dtcScanning || n < 2) return;
+  addCodes(pl + 2, n - 2);
+}
+
+static void milStatus(uint8_t a) {
+  milOn = a & 0x80;
+  milCount = a & 0x7F;
+}
+
+static void dtcFrame(uint32_t id, const uint8_t* d, uint8_t len) {
+  uint8_t pci = d[0] >> 4;
+  if (pci == 0) {                                         // single frame
+    uint8_t n = d[0] & 0x0F;
+    if (n == 0 || n > len - 1) return;
+    if (d[1] == 0x43) mode03Answer(d + 1, n);
+    if (d[1] == 0x44) { dtcCount = 0; dtcTruncated = false; milOn = false; milCount = 0; dtcHave = true; publishDiag(false); }
+  } else if (pci == 1 && len == 8 && d[2] == 0x43) {      // first frame of a long code list
+    tp.active = true;
+    tp.id = id;
+    tp.total = ((uint16_t)(d[0] & 0x0F) << 8) | d[1];
+    if (tp.total > sizeof(tp.buf)) tp.total = sizeof(tp.buf);   // keep what fits
+    memcpy(tp.buf, d + 2, 6);
+    tp.have = 6;
+    tp.seq = 1;
+    const uint8_t fc[8] = {0x30, 0x00, 0x00, 0x55, 0x55, 0x55, 0x55, 0x55};  // send the rest, no gaps
+    obdSend(id - 8, fc);                                 // answer goes to that module's own address
+  } else if (pci == 2 && tp.active && id == tp.id) {      // consecutive frame
+    if ((d[0] & 0x0F) != (tp.seq & 0x0F)) { tp.active = false; return; }   // lost a frame
+    tp.seq++;
+    uint16_t take = tp.total - tp.have;
+    if (take > 7) take = 7;
+    if (take > len - 1) take = len - 1;
+    memcpy(tp.buf + tp.have, d + 1, take);
+    tp.have += take;
+    if (tp.have >= tp.total) { tp.active = false; mode03Answer(tp.buf, tp.total); }
+  }
+}
+
+static uint8_t dtcStartScan() {
+#if OBD_ENABLED
+  if (!obdReady) return RES_UNSUPPORTED;
+  if (!carAwake()) return RES_CAR_OFF;
+  dtcScanning = true;
+  dtcCount = 0; dtcTruncated = false; tp.active = false;
+  dtcScanEndMs = millis() + 2000;
+  const uint8_t pid01[8] = {0x02, 0x01, 0x01, 0x55, 0x55, 0x55, 0x55, 0x55};
+  const uint8_t mode03[8] = {0x01, 0x03, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55};
+  obdSend(0x7DF, pid01);
+  obdSend(0x7DF, mode03);
+  publishDiag(false);
+  return RES_OK;
+#else
+  return RES_UNSUPPORTED;
+#endif
+}
+
+static uint8_t dtcClear() {
+#if OBD_ENABLED
+  if (!obdReady) return RES_UNSUPPORTED;
+  if (!carAwake()) return RES_CAR_OFF;
+  const uint8_t mode04[8] = {0x01, 0x04, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55};
+  obdSend(0x7DF, mode04);                                // modules answer 0x44; see dtcFrame
+  return RES_OK;
+#else
+  return RES_UNSUPPORTED;
+#endif
+}
+
+static void dtcTick() {
+  if (dtcScanning && (int32_t)(millis() - dtcScanEndMs) >= 0) {
+    dtcScanning = false;
+    dtcHave = true;
+    tp.active = false;
+    publishDiag(false);
+  }
 }
 
 // ---- Hazard / panic timers and the alarm input ------------------------------
@@ -528,6 +752,12 @@ static uint8_t execute(uint8_t cmd) {
       walkAwayOn = true;
       return RES_OK;
 
+    case CMD_DTC_SCAN:
+      return dtcStartScan();
+
+    case CMD_DTC_CLEAR:
+      return dtcClear();
+
     case CMD_TRUNK:
       if (PIN_TRUNK < 0) return RES_UNSUPPORTED;
       pulse(PIN_TRUNK);
@@ -561,20 +791,42 @@ static void checkWalkAway() {
 // ---- BLE callbacks ---------------------------------------------------------
 class CommandCallbacks : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& connInfo) override {
-    QueuedCommand q = {0, RES_NONE};
+    QueuedCommand q = newQueued();
     NimBLEAttValue v = c->getValue();
 
     if (!connInfo.isEncrypted() || !connInfo.isAuthenticated()) {
       q.preResult = RES_BAD_AUTH;
     } else if ((int32_t)(lockoutUntilMs - millis()) > 0) {
       q.preResult = RES_LOCKED_OUT;
-    } else if (v.size() != 1 + MAC_LEN) {
+    } else if (v.size() != 1 + MAC_LEN && v.size() != 2 + MAC_LEN && v.size() != KEY_OP_LEN) {
       q.preResult = RES_BAD_FORMAT;
     } else {
-      q.cmd = v.data()[0];
+      const uint8_t* d = v.data();
+      q.cmd = d[0];
       uint8_t expected[MAC_LEN];
-      bool ok = computeMac(q.cmd, nonce, expected) &&
-                constantTimeEqual(expected, v.data() + 1, MAC_LEN);
+      bool ok = false;
+      if (v.size() == 1 + MAC_LEN) {                       // owner: [cmd][mac]
+        ok = computeMac(q.cmd, nonce, expected) && constantTimeEqual(expected, d + 1, MAC_LEN);
+        q.slot = OWNER;
+      } else if (v.size() == 2 + MAC_LEN) {                // family key: [cmd][slot][mac]
+        uint8_t s = d[1];
+        ok = s < GUEST_SLOTS && (guestUsed & (1 << s)) &&
+             computeMac(q.cmd, nonce, expected, guestKeys[s]) && constantTimeEqual(expected, d + 2, MAC_LEN);
+        q.slot = s;
+      } else {                                             // key management, owner key only
+        ok = (q.cmd == CMD_KEY_ADD || q.cmd == CMD_KEY_REMOVE) && d[1] < GUEST_SLOTS &&
+             keyOpMac(nonce, d, expected) && constantTimeEqual(expected, d + 34, MAC_LEN);
+        if (ok) {
+          q.slot = OWNER;
+          q.keySlot = d[1];
+          uint8_t ks[32];
+          keyStream(nonce, ks);
+          for (int i = 0; i < 32; i++) q.key[i] = d[2 + i] ^ ks[i];
+        }
+      }
+      if (ok && (q.cmd == CMD_KEY_ADD || q.cmd == CMD_KEY_REMOVE) && v.size() != KEY_OP_LEN) {
+        q.preResult = RES_BAD_FORMAT;                      // key changes must use the key packet
+      }
       if (ok) {
         badAuthCount = 0;
       } else {
@@ -619,6 +871,31 @@ class ServerCallbacks : public NimBLEServerCallbacks {
   }
 };
 
+// Who may do what: family keys can't manage keys or clear codes.
+static uint8_t runCommand(const QueuedCommand& q) {
+  if (q.preResult != RES_NONE) return q.preResult;
+  const bool owner = q.slot == OWNER;
+  if (q.fromLte && (q.cmd == CMD_KEY_ADD || q.cmd == CMD_KEY_REMOVE)) return RES_BAD_FORMAT;  // Bluetooth only
+  switch (q.cmd) {
+    case CMD_KEY_ADD: {
+      if (!owner) return RES_OWNER_ONLY;
+      uint8_t any = 0;
+      for (int i = 0; i < 32; i++) any |= q.key[i];
+      if (!any) return RES_BAD_FORMAT;                   // never store an all-zero key
+      storeGuestKey(q.keySlot, q.key);
+      return RES_OK;
+    }
+    case CMD_KEY_REMOVE:
+      if (!owner) return RES_OWNER_ONLY;
+      storeGuestKey(q.keySlot, nullptr);
+      return RES_OK;
+    case CMD_DTC_CLEAR:
+      if (!owner) return RES_OWNER_ONLY;
+      break;
+  }
+  return execute(q.cmd);
+}
+
 // ---- Setup / loop ----------------------------------------------------------
 void setup() {
   Serial.begin(115200);
@@ -653,6 +930,7 @@ void setup() {
   setCpuFrequencyMhz(80);  // saves power; BLE runs fine at 80 MHz
 
   cmdQueue = xQueueCreate(4, sizeof(QueuedCommand));
+  loadGuestKeys();
 
   NimBLEDevice::init(EMBER_DEVICE_NAME);
   NimBLEDevice::setSecurityAuth(true, true, true);          // bonding, MITM protection, LE Secure Connections
@@ -681,10 +959,15 @@ void setup() {
       VEHICLE_UUID,
       NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::NOTIFY);
 
+  diagChar = svc->createCharacteristic(
+      DIAG_UUID,
+      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC | NIMBLE_PROPERTY::NOTIFY);
+
   svc->start();
   newChallenge();
   obdSetup();
   publishVehicle(true);
+  publishDiag(true);
   lteSetup();
   updateEngineState();
   publishStatus(true);
@@ -715,7 +998,7 @@ void setup() {
 void loop() {
   QueuedCommand q;
   if (xQueueReceive(cmdQueue, &q, pdMS_TO_TICKS(250)) == pdTRUE) {
-    lastResult = (q.preResult != RES_NONE) ? q.preResult : execute(q.cmd);
+    lastResult = runCommand(q);
     commandSeq++;
     if (q.fromLte) lteRecordAck(q.nonce, lastResult);
     Serial.printf("Command 0x%02X -> result %u\n", q.cmd, lastResult);

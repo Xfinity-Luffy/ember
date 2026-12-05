@@ -61,6 +61,12 @@ struct ContentView: View {
         .sheet(isPresented: $showSettings) { SettingsView().environmentObject(car) }
         .sheet(isPresented: $car.showingVehicles) { VehiclesView().environmentObject(car) }
         .onOpenURL { url in handleLink(url) }
+        .onAppear { if let url = car.pendingLink { car.pendingLink = nil; handleLink(url) } }
+        .onChange(of: car.pendingLink) { _, url in
+            guard let url else { return }
+            car.pendingLink = nil
+            handleLink(url)
+        }
         .onAppear { locator.useVehicle(spotKey: car.selectedVehicle.spotKey) }
         .onChange(of: car.selectedVehicleID) { _, _ in locator.useVehicle(spotKey: car.selectedVehicle.spotKey) }
         // While the app is connected to the bridge, the phone is at the car:
@@ -69,7 +75,7 @@ struct ContentView: View {
         .onChange(of: car.link) { _, link in locator.nearCar = link == .ready && !car.demoMode }
     }
 
-    /// ember://lock, unlock, start, trunk, location, home (from widgets and the Live Activity).
+    /// ember://lock, unlock, start, trunk, location, parking, maintenance, home (from widgets and the Live Activity).
     private func handleLink(_ url: URL) {
         guard url.scheme == EmberLink.scheme, car.hasVehicles else { return }
         showSettings = false
@@ -81,8 +87,9 @@ struct ContentView: View {
             car.selectedTab = .remote
             if car.status.engineRunning { car.notify("\(car.carName) is already running", kind: .info) }
             else { car.requestStart(source: .widget) }
-        case "trunk": car.selectedTab = .remote; car.perform(.trunk, source: .widget)
-        case "location": car.selectedTab = .location
+        case "trunk": car.selectedTab = .remote; car.confirmTrunk = true   // always asks first
+        case "location", "parking": car.selectedTab = .location
+        case "maintenance": car.selectedTab = .vehicle; car.showingMaintenance = true
         default: car.selectedTab = .remote
         }
     }
@@ -94,7 +101,6 @@ struct RemoteView: View {
     @EnvironmentObject private var car: CarController
     @EnvironmentObject private var locator: CarLocator
     @Binding var showSettings: Bool
-    @State private var confirmTrunk = false
 
     private var ready: Bool { car.link.isUsable && car.pending == nil }
     private var running: Bool { car.status.engineRunning }
@@ -134,7 +140,7 @@ struct RemoteView: View {
             Text("The battery reads \(String(format: "%.1f", car.lowBatteryStartWarning ?? 0)) V. The engine may not crank, and trying can drain it further.")
         }
         // The trunk can't be closed from the phone, so ask first.
-        .confirmationDialog("Open the trunk of \(car.carName)?", isPresented: $confirmTrunk, titleVisibility: .visible) {
+        .confirmationDialog("Open the trunk of \(car.carName)?", isPresented: $car.confirmTrunk, titleVisibility: .visible) {
             Button("Open trunk") { car.perform(.trunk) }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -296,7 +302,7 @@ struct RemoteView: View {
             Spacer()
             DockButton(title: "Trunk", symbol: "car.side.rear.open", tint: Palette.cool,
                        on: false, busy: car.pending == .trunk, enabled: ready) {
-                confirmTrunk = true
+                car.confirmTrunk = true
             }
             Spacer()
             DockButton(title: !running && car.defrostOnStart ? "Next start" : "Defrost",

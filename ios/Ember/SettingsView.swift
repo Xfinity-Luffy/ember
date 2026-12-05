@@ -23,6 +23,7 @@ struct SettingsView: View {
                         if car.hasVehicles {
                             connectionSection
                             if !car.demoMode || !car.hasKey { keySection }
+                            FamilySettingsSection()
                         }
                         securitySection
                         startSection
@@ -54,9 +55,12 @@ struct SettingsView: View {
             .sheet(isPresented: $showPairingHelp) { PairingHelpView() }
             .sheet(isPresented: $showVehicles) { VehiclesView().environmentObject(car) }
             .sheet(isPresented: $scanningKey) {
-                KeyScannerSheet { key in
+                KeyScannerSheet(onKey: { key in
                     if car.saveKey(hex: key) { car.notify("Bridge key saved", kind: .success) }
-                }
+                }, onInvite: { invite in
+                    car.applyFamilyInvite(invite)
+                    car.notify("Family key saved", kind: .success)
+                })
             }
         }
     }
@@ -118,6 +122,10 @@ struct SettingsView: View {
                         ForEach(ConnectionMode.allCases) { mode in Text(mode.title).tag(mode) }
                     }
                     .pickerStyle(.segmented)
+                    .disabled(car.selectedVehicle.isFamilyKey)
+                    if car.selectedVehicle.isFamilyKey {
+                        Text("Family keys work over Bluetooth only.").font(.caption).foregroundStyle(.secondary)
+                    }
                     Text(car.connectionMode.explanation)
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -196,7 +204,8 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
                     Button {
-                        if car.saveKey(hex: keyText) { keyText = "" }
+                        if let invite = FamilyInvite(text: keyText) { car.applyFamilyInvite(invite); keyText = "" }
+                        else if car.saveKey(hex: keyText) { keyText = "" }
                         else { keyError = "That isn't a 64-character key. Copy the exact EMBER_SECRET_HEX value from config.h." }
                     } label: {
                         Text("Save key")
@@ -227,7 +236,6 @@ struct SettingsView: View {
             ToggleRow(icon: "windshield.rear.and.heat.waves", color: Palette.cool,
                       title: "Rear defrost with every start", subtitle: "Turns on once the engine is running",
                       isOn: $car.defrostOnStart)
-            Divider().overlay(Palette.stroke)
             Divider().overlay(Palette.stroke)
             ToggleRow(icon: "snowflake", color: Palette.cool,
                       title: "Defrost when it's cold", subtitle: "Turns on rear defrost after a start if it's near freezing",

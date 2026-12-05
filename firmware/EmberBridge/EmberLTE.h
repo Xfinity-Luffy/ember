@@ -434,7 +434,8 @@ static void sendReport() {
   int n = parseRelayResponse(resp, packets, 8, &fast);
   if (fast) fastUntilMs = millis() + 120000UL;
   for (int i = 0; i < n; i++) {
-    QueuedCommand q = {0, RES_NONE, 1, {0}};
+    QueuedCommand q = newQueued();   // cellular commands are signed with the owner key
+    q.fromLte = 1;
     memcpy(q.nonce, packets[i] + 5, 8);
     q.preResult = lteVerifyCommand(packets[i], nowUnix(), &q.cmd);
     if (q.preResult == RES_NONE) Serial.printf("LTE: command 0x%02X\n", q.cmd);

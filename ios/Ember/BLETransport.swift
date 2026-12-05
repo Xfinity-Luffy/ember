@@ -34,6 +34,7 @@ final class BLETransport: NSObject, CarTransport {
     var onError: ((String) -> Void)?
     var onVehicle: ((VehicleInfo) -> Void)?
     var onCellular: ((CellularUpdate) -> Void)?   // not used over Bluetooth
+    var onDiag: ((DiagReport) -> Void)?
 
     private let secret: () -> SymmetricKey?
     private var central: CBCentralManager?
@@ -42,6 +43,7 @@ final class BLETransport: NSObject, CarTransport {
     private var commandChar: CBCharacteristic?
     private var statusChar: CBCharacteristic?
     private var vehicleChar: CBCharacteristic?
+    private var diagChar: CBCharacteristic?
     private var latestStatus: CarStatus?
     private var wantsConnection = false
     private var commandInFlight = false
@@ -54,15 +56,25 @@ final class BLETransport: NSObject, CarTransport {
     private let savedPeripheralKey: String
     /// This vehicle's ID, advertised by its bridge (first 8 bytes of HMAC(key,"EMBR-ID")).
     private let expectedCarId: () -> Data?
+    /// Set when this phone uses a family key: its slot on the bridge.
+    private let familySlot: UInt8?
 
     private var link: LinkState = .searching {
         didSet { if link != oldValue { onLinkChange?(link) } }
     }
 
-    init(secret: @escaping () -> SymmetricKey?, peripheralKey: String) {
+    /// familySlot/bridgeId: for a family key, which slot it is and the owner's car ID
+    /// (a family key can't work out the car ID itself).
+    init(secret: @escaping () -> SymmetricKey?, peripheralKey: String,
+         familySlot: UInt8? = nil, bridgeId: Data? = nil) {
         self.secret = secret
         self.savedPeripheralKey = peripheralKey
-        self.expectedCarId = { secret().flatMap { Data(hexString: EmberCloud.ids(key: $0).carId) } }
+        self.familySlot = familySlot
+        if let bridgeId {
+            self.expectedCarId = { bridgeId }
+        } else {
+            self.expectedCarId = { secret().flatMap { Data(hexString: EmberCloud.ids(key: $0).carId) } }
+        }
         super.init()
     }
 
@@ -85,6 +97,17 @@ final class BLETransport: NSObject, CarTransport {
     }
 
     func send(_ command: CarCommand) async throws {
+        let slot = familySlot
+        try await exchange { nonce, key in EmberProtocol.commandPacket(command, nonce: nonce, secret: key, slot: slot) }
+    }
+
+    func sendKey(_ op: KeyOperation, slot: UInt8, key: Data?) async throws {
+        guard familySlot == nil else { throw CarError.rejected(.ownerOnly) }
+        try await exchange { nonce, owner in EmberProtocol.keyPacket(op, slot: slot, newKey: key, nonce: nonce, owner: owner) }
+    }
+
+    /// Challenge, signed packet, then wait for the bridge's result.
+    private func exchange(_ build: (Data, SymmetricKey) -> Data) async throws {
         guard link == .ready, let p = peripheral, let ch = challengeChar, let cmd = commandChar else {
             throw CarError.notConnected
         }
@@ -101,7 +124,7 @@ final class BLETransport: NSObject, CarTransport {
 
         // 2. Send the signed command.
         let previousSeq = latestStatus?.sequence ?? 0
-        let packet = EmberProtocol.commandPacket(command, nonce: nonce, secret: key)
+        let packet = build(nonce, key)
         let writer = Waiter<Void>()
         writeWaiter = writer
         try await writer.wait(timeout: 5) { p.writeValue(packet, for: cmd, type: .withResponse) }
@@ -149,6 +172,7 @@ final class BLETransport: NSObject, CarTransport {
         commandChar = nil
         statusChar = nil
         vehicleChar = nil
+        diagChar = nil
         latestStatus = nil
     }
 
@@ -237,7 +261,8 @@ extension BLETransport: @preconcurrency CBPeripheralDelegate {
             return
         }
         peripheral.discoverCharacteristics(
-            [EmberProtocol.challenge, EmberProtocol.command, EmberProtocol.status, EmberProtocol.vehicle], for: service)
+            [EmberProtocol.challenge, EmberProtocol.command, EmberProtocol.status, EmberProtocol.vehicle,
+             EmberProtocol.diag], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
@@ -247,6 +272,7 @@ extension BLETransport: @preconcurrency CBPeripheralDelegate {
             case EmberProtocol.command: commandChar = c
             case EmberProtocol.status: statusChar = c
             case EmberProtocol.vehicle: vehicleChar = c
+            case EmberProtocol.diag: diagChar = c
             default: break
             }
         }
@@ -262,6 +288,10 @@ extension BLETransport: @preconcurrency CBPeripheralDelegate {
             peripheral.setNotifyValue(true, for: vehicleChar)
             peripheral.readValue(for: vehicleChar)
         }
+        if let diagChar {      // check-engine codes (newer bridge firmware)
+            peripheral.setNotifyValue(true, for: diagChar)
+            peripheral.readValue(for: diagChar)
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
@@ -272,6 +302,13 @@ extension BLETransport: @preconcurrency CBPeripheralDelegate {
                 readWaiter?.finish(.success(characteristic.value ?? Data()))
             }
             readWaiter = nil
+            return
+        }
+
+        if characteristic.uuid == EmberProtocol.diag {
+            if error == nil, let data = characteristic.value, let report = DiagReport(packet: data) {
+                onDiag?(report)
+            }
             return
         }
 

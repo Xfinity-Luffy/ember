@@ -13,11 +13,16 @@ enum OutsideTemperature {
         UserDefaults.standard.set(c.longitude, forKey: lonKey)
     }
 
-    /// Degrees Celsius, or nil if unknown (no location yet, offline, etc.).
-    static func celsius() async -> Double? {
+    /// The phone's last known position, used when a vehicle has no saved spot yet.
+    static var phoneCoordinate: CLLocationCoordinate2D? {
         let d = UserDefaults.standard
         guard d.object(forKey: latKey) != nil else { return nil }
-        let lat = d.double(forKey: latKey), lon = d.double(forKey: lonKey)
+        return CLLocationCoordinate2D(latitude: d.double(forKey: latKey), longitude: d.double(forKey: lonKey))
+    }
+
+    /// Degrees Celsius at a spot, or nil if unknown (offline, etc.).
+    static func celsius(at spot: CLLocationCoordinate2D) async -> Double? {
+        let lat = spot.latitude, lon = spot.longitude
         var parts = URLComponents(string: "https://api.open-meteo.com/v1/forecast")
         parts?.queryItems = [URLQueryItem(name: "latitude", value: String(format: "%.3f", lat)),
                              URLQueryItem(name: "longitude", value: String(format: "%.3f", lon)),

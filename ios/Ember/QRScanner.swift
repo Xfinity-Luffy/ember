@@ -2,9 +2,11 @@ import SwiftUI
 import AVFoundation
 
 /// Scans the bridge key QR code made by the key generator page.
-/// Accepts "EMBER-KEY:<64 hex>" or just the 64 hex characters.
+/// Accepts "EMBER-KEY:<64 hex>" or just the 64 hex characters, and family invites
+/// ("EMBER-FAMILY:...") when onInvite is set.
 struct KeyScannerSheet: View {
     let onKey: (String) -> Void
+    var onInvite: ((FamilyInvite) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var problem: String?
 
@@ -13,7 +15,11 @@ struct KeyScannerSheet: View {
             ZStack {
                 Color.black.ignoresSafeArea()
                 QRCameraView { text in
-                    if let key = KeyScannerSheet.key(from: text) {
+                    if let onInvite, let invite = FamilyInvite(text: text) {
+                        Haptics.success()
+                        onInvite(invite)
+                        dismiss()
+                    } else if let key = KeyScannerSheet.key(from: text) {
                         Haptics.success()
                         onKey(key)
                         dismiss()

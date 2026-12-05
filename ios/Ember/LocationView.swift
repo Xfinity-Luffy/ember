@@ -60,6 +60,7 @@ struct LocationView: View {
                         mapCard
                         infoCard
                     }
+                    ParkingTimerCard(spot: spot, place: locator.address)
                 }
                 .padding(.horizontal, 20)
                 .padding(.bottom, 110)

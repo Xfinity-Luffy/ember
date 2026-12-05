@@ -57,6 +57,16 @@ jobs:
           fi
           test -x build/Build/Products/Release-iphoneos/Ember.app/Ember
 
+      - name: Embed entitlements (App Group for the status widget)
+        working-directory: ios
+        run: |
+          # The build is unsigned, so the App Group would be lost. A placeholder ("ad-hoc")
+          # signature carries it; Sideloadly replaces the signature and keeps the entitlements.
+          APP=build/Build/Products/Release-iphoneos/Ember.app
+          codesign --force --sign - --entitlements Support/EmberWidgets.entitlements "$APP/PlugIns/EmberWidgets.appex"
+          codesign --force --sign - --entitlements Support/Ember.entitlements "$APP"
+          codesign -d --entitlements - "$APP" 2>/dev/null | grep -q "group.app.ember.remote" && echo "App Group embedded"
+
       - name: Package Ember.ipa
         working-directory: ios
         run: |

@@ -14,6 +14,12 @@ targets:
       - path: Shared
     dependencies:
       - target: EmberWidgets
+    # Shared with the widgets so the status widget can show the car's last status.
+    entitlements:
+      path: Support/Ember.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.app.ember.remote
     info:
       path: Support/Info.plist
       properties:
@@ -23,7 +29,7 @@ targets:
         NSBluetoothAlwaysUsageDescription: Ember connects to your car's bridge over Bluetooth.
         NSLocationWhenInUseUsageDescription: Ember uses your location to remember where your car is parked and show how far away it is.
         NSFaceIDUsageDescription: Ember uses Face ID to confirm it's you before unlocking or starting the car.
-        NSCameraUsageDescription: Ember uses the camera to scan your bridge key's QR code.
+        NSCameraUsageDescription: Ember uses the camera to scan your bridge key's QR code or a family invite.
         NSSupportsLiveActivities: true
         # Lets animations run at up to 120 Hz on ProMotion iPhones (otherwise capped at 60).
         CADisableMinimumFrameDurationOnPhone: true
@@ -59,6 +65,11 @@ targets:
     sources:
       - path: Widgets
       - path: Shared
+    entitlements:
+      path: Support/EmberWidgets.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.app.ember.remote
     info:
       path: Support/Widgets-Info.plist
       properties:
