@@ -75,11 +75,15 @@ struct ParkingTimer: Codable, Equatable {
     /// The reminder choices offered, in minutes before the end.
     static let choices = [0, 5, 10, 15, 30, 60]
     static func label(_ minutes: Int) -> String {
-        switch minutes {
-        case 0: return "When time is up"
-        case 60: return "1 hour before"
-        default: return "\(minutes) min before"
-        }
+        if minutes == 0 { return "When time is up" }
+        return duration(minutes) + " before"
+    }
+    /// 45 -> "45 min", 60 -> "1 hour", 90 -> "1 hr 30 min"
+    static func duration(_ minutes: Int) -> String {
+        let h = minutes / 60, m = minutes % 60
+        if h == 0 { return "\(m) min" }
+        if m == 0 { return h == 1 ? "1 hour" : "\(h) hours" }
+        return "\(h) hr \(m) min"
     }
 
     private static let storeKey = "ember.parkingTimer"
@@ -136,7 +140,7 @@ enum Reminders {
                 content.title = "Parking time is up"
                 content.body = "\(timer.vehicleName)\(place). Tap for directions back to the car."
             } else {
-                content.title = "Parking ends in \(minutes == 60 ? "1 hour" : "\(minutes) minutes")"
+                content.title = "Parking ends in \(ParkingTimer.duration(minutes))"
                 content.body = "\(timer.vehicleName)\(place). Tap for directions back to the car."
             }
             content.sound = .default
@@ -148,7 +152,8 @@ enum Reminders {
     }
 
     static func cancelParking() {
-        center.removePendingNotificationRequests(withIdentifiers: ParkingTimer.choices.map { parkingPrefix + "\($0)" })
+        // Custom reminder times have their own IDs, so remove every parking one.
+        center.removePendingNotificationRequests(withIdentifiers: (0...720).map { parkingPrefix + "\($0)" })
     }
 
     // Maintenance: a reminder a week before and on the due date, at 9 AM.

@@ -91,8 +91,23 @@ struct ParkingTimerSetup: View {
     @State private var minutes = 60
     @State private var until = Calendar.current.date(byAdding: .hour, value: 1, to: Date()) ?? Date()
     @State private var remind: Set<Int> = ParkingTimer.lastChoice
+    /// Custom length (any hours and minutes) instead of a preset.
+    @State private var customLength = false
+    /// Custom reminder being set up.
+    @State private var addingReminder = false
+    @State private var customReminder = 20
 
     private let presets = [15, 30, 60, 120, 180]
+
+    /// The standard reminder times plus any custom ones the person added.
+    private var reminderRows: [Int] { Set(ParkingTimer.choices).union(remind).sorted() }
+
+    private var customHours: Binding<Int> {
+        Binding(get: { minutes / 60 }, set: { minutes = max(5, $0 * 60 + minutes % 60) })
+    }
+    private var customMinutes: Binding<Int> {
+        Binding(get: { minutes % 60 }, set: { minutes = max(5, (minutes / 60) * 60 + $0) })
+    }
 
     private var ends: Date {
         mode == .length ? Date().addingTimeInterval(TimeInterval(minutes * 60)) : until
@@ -110,19 +125,27 @@ struct ParkingTimerSetup: View {
                     }
                     .pickerStyle(.segmented)
                     if mode == .length {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             ForEach(presets, id: \.self) { m in
-                                Button { minutes = m } label: {
-                                    Text(presetLabel(m)).font(.subheadline.weight(.semibold))
-                                        .frame(maxWidth: .infinity, minHeight: 36)
-                                        .background(minutes == m ? Palette.accent.opacity(0.3) : Color.secondary.opacity(0.12),
-                                                    in: Capsule())
+                                chip(presetLabel(m), selected: !customLength && minutes == m) {
+                                    customLength = false
+                                    minutes = m
                                 }
-                                .buttonStyle(.plain)
                             }
+                            chip("Custom", selected: customLength) { customLength = true }
                         }
-                        Stepper("\(minutes / 60 > 0 ? "\(minutes / 60) hr " : "")\(minutes % 60 > 0 || minutes < 60 ? "\(minutes % 60) min" : "")",
-                                value: $minutes, in: 5...(12 * 60), step: 5)
+                        if customLength {
+                            HStack(spacing: 0) {
+                                Picker("Hours", selection: customHours) {
+                                    ForEach(0...12, id: \.self) { Text("\($0) hr").tag($0) }
+                                }
+                                Picker("Minutes", selection: customMinutes) {
+                                    ForEach(Array(stride(from: 0, through: 55, by: 5)), id: \.self) { Text("\($0) min").tag($0) }
+                                }
+                            }
+                            .pickerStyle(.wheel)
+                            .frame(height: 130)
+                        }
                     } else {
                         DatePicker("Ends at", selection: $until, in: Date().addingTimeInterval(5 * 60)..., displayedComponents: [.hourAndMinute])
                     }
@@ -131,7 +154,7 @@ struct ParkingTimerSetup: View {
                 }
 
                 Section {
-                    ForEach(ParkingTimer.choices, id: \.self) { m in
+                    ForEach(reminderRows, id: \.self) { m in
                         let fits = m == 0 || m < totalMinutes
                         Button {
                             if remind.contains(m) { remind.remove(m) } else { remind.insert(m) }
@@ -150,6 +173,28 @@ struct ParkingTimerSetup: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!fits)
+                    }
+                    if addingReminder {
+                        Stepper(ParkingTimer.label(customReminder), value: $customReminder, in: 1...max(1, totalMinutes - 1))
+                        HStack {
+                            Button("Cancel") { addingReminder = false }
+                            Spacer()
+                            Button("Add reminder") {
+                                remind.insert(customReminder)
+                                addingReminder = false
+                            }
+                            .fontWeight(.semibold)
+                            .disabled(customReminder >= totalMinutes)
+                        }
+                        .buttonStyle(.borderless)
+                    } else {
+                        Button {
+                            customReminder = min(20, max(1, totalMinutes - 1))
+                            addingReminder = true
+                        } label: {
+                            Label("Custom reminder…", systemImage: "plus.circle.fill")
+                        }
+                        .disabled(totalMinutes < 2)
                     }
                 } header: {
                     Text("Remind me")
@@ -179,9 +224,19 @@ struct ParkingTimerSetup: View {
         }
     }
 
+    private func chip(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).font(.footnote.weight(.semibold))
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .background(selected ? Palette.accent.opacity(0.3) : Color.secondary.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     private var remindFooter: String {
         let chosen = remind.filter { $0 == 0 || $0 < totalMinutes }
         if chosen.isEmpty { return "No reminders picked. The timer still shows on this screen." }
-        return "Pick as many as you like. Ember remembers your picks for next time. Greyed-out times are longer than the timer."
+        return "Pick as many as you like, or add your own. Ember remembers your picks for next time. Greyed-out times are longer than the timer."
     }
 }
