@@ -25,10 +25,9 @@ final class DemoTransport: CarTransport {
     func start() {
         onLinkChange?(.demo)
         onStatus?(status)
-        // Sample readings so the Vehicle tab has something to show (one tire a bit low).
-        onVehicle?(VehicleInfo(fuelPercent: 62, fuelAgeMinutes: 14,
-                               tiresPSI: [36.0, 35.5, 36.0, 29.5], tiresAgeMinutes: 14,
-                               batteryVolts: 12.6))
+        // Sample readings so the Vehicle tab has something to show (one tire a bit low,
+        // a cold morning: the cabin warms up while the engine runs).
+        onVehicle?(info)
         ticker?.cancel()
         ticker = Task { [weak self] in
             while !Task.isCancelled {
@@ -84,8 +83,18 @@ final class DemoTransport: CarTransport {
         onStatus?(status)
     }
 
+    private var info = VehicleInfo(fuelPercent: 62, fuelAgeMinutes: 14,
+                                   tiresPSI: [36.0, 35.5, 36.0, 29.5], tiresAgeMinutes: 14,
+                                   batteryVolts: 12.6, outsideCelsius: -3, cabinCelsius: 1)
+    private var ticks = 0
+
     private func tick() {
         guard status.engineRunning || status.hazardsOn || status.panicOn else { return }
+        ticks += 1
+        if status.engineRunning, ticks % 4 == 0, let cabin = info.cabinCelsius, cabin < 21 {
+            info.cabinCelsius = min(21, cabin + 0.5)      // heater warming the cabin
+            onVehicle?(info)
+        }
         if status.engineRunning {
             status.secondsRemaining -= 1
             if status.secondsRemaining <= 0 { status.engineRunning = false; status.secondsRemaining = 0 }

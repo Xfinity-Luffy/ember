@@ -120,6 +120,7 @@ struct RemoteView: View {
             .padding(.bottom, 8)
         }
         .animation(.easeInOut(duration: 0.25), value: car.status)
+        .task(id: car.selectedVehicleID) { await car.refreshWeather() }
         .alert("Battery is low", isPresented: Binding(get: { car.lowBatteryStartWarning != nil },
                                                     set: { if !$0 { car.lowBatteryStartWarning = nil } })) {
             Button("Start anyway") {
@@ -220,9 +221,9 @@ struct RemoteView: View {
 
             HStack {
                 if running {
-                    chip(running && car.status.secondsRemaining > 0
-                         ? "Running \(clock(car.status.secondsRemaining))" : "Running",
-                         symbol: "engine.combustion.fill", tint: Palette.accentSoft)
+                    chip(runningText, symbol: "engine.combustion.fill", tint: Palette.accentSoft)
+                } else if let temps = tempsText {
+                    chip(temps, symbol: "thermometer.medium", tint: .primary)
                 }
                 Spacer()
                 if car.vehicle.batteryIsLow, let v = car.vehicle.batteryVolts {
@@ -237,6 +238,21 @@ struct RemoteView: View {
             }
         }
         .frame(minHeight: 90, maxHeight: .infinity)
+    }
+
+    /// "Running 12:30 · 58° inside" while the engine runs.
+    private var runningText: String {
+        var t = car.status.secondsRemaining > 0 ? "Running \(clock(car.status.secondsRemaining))" : "Running"
+        if let cabin = car.vehicle.cabinCelsius { t += " · \(OutsideTemperature.text(cabin)) in" }
+        return t
+    }
+
+    /// "28° out · 41° in" when the engine is off.
+    private var tempsText: String? {
+        var parts: [String] = []
+        if let o = car.outsideCelsius { parts.append("\(OutsideTemperature.text(o)) out") }
+        if let c = car.vehicle.cabinCelsius { parts.append("\(OutsideTemperature.text(c)) in") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func chip(_ text: String, symbol: String, tint: Color) -> some View {

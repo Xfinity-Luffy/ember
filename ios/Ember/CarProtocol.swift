@@ -145,13 +145,21 @@ struct VehicleInfo: Equatable {
     /// 12 V battery, from the bridge (resistor divider, or OBD-II while the car is on).
     var batteryVolts: Double?
 
+    /// The car's own outside-air sensor (from OBD-II while the car is on).
+    var outsideCelsius: Double?
+    /// Cabin temperature from the bridge's under-dash sensor, if fitted.
+    var cabinCelsius: Double?
+
     /// Below this, a remote start may not crank the engine.
     static let lowBatteryVolts = 11.8
     var batteryIsLow: Bool { (batteryVolts ?? 99) < Self.lowBatteryVolts }
 
     init() {}
-    init(fuelPercent: Int?, fuelAgeMinutes: Int?, tiresPSI: [Double]?, tiresAgeMinutes: Int?, batteryVolts: Double? = nil) {
+    init(fuelPercent: Int?, fuelAgeMinutes: Int?, tiresPSI: [Double]?, tiresAgeMinutes: Int?,
+         batteryVolts: Double? = nil, outsideCelsius: Double? = nil, cabinCelsius: Double? = nil) {
         self.batteryVolts = batteryVolts
+        self.outsideCelsius = outsideCelsius
+        self.cabinCelsius = cabinCelsius
         self.fuelPercent = fuelPercent
         self.fuelAgeMinutes = fuelAgeMinutes
         self.tiresPSI = tiresPSI
@@ -176,6 +184,11 @@ struct VehicleInfo: Equatable {
         // Newer bridges add [battery mV LE16] with flag bit2.
         if b.count >= 17, b[1] & 0x04 != 0, u16(15) != 0xFFFF {
             batteryVolts = Double(u16(15)) / 1000
+        }
+        // ... then [outside °C×10][cabin °C×10], signed, with flags bit3 / bit4.
+        if b.count >= 21 {
+            if b[1] & 0x08 != 0 { outsideCelsius = Double(Int16(bitPattern: u16(17))) / 10 }
+            if b[1] & 0x10 != 0 { cabinCelsius = Double(Int16(bitPattern: u16(19))) / 10 }
         }
     }
 }

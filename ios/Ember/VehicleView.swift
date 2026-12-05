@@ -19,6 +19,9 @@ struct VehicleView: View {
                     FuelCard(percent: car.vehicle.fuelPercent,
                              ageMinutes: car.vehicle.fuelAgeMinutes,
                              connected: car.link.isUsable)
+                    TemperatureCard(outside: car.outsideCelsius, outsideFromCar: car.outsideIsFromCar,
+                                    cabin: car.vehicle.cabinCelsius, running: car.status.engineRunning)
+                        .task { await car.refreshWeather() }
                     BatteryCard(volts: car.vehicle.batteryVolts, running: car.status.engineRunning)
                     TireCard(psi: car.vehicle.tiresPSI,
                              ageMinutes: car.vehicle.tiresAgeMinutes,
@@ -59,6 +62,76 @@ func updatedText(_ minutes: Int?) -> String? {
     case 1..<60: return "Updated \(m) min ago"
     case 60..<(48 * 60): return "Updated \(m / 60) hr ago"
     default: return "Updated \(m / (24 * 60)) days ago"
+    }
+}
+
+// MARK: - Temperature
+
+struct TemperatureCard: View {
+    let outside: Double?
+    let outsideFromCar: Bool
+    let cabin: Double?
+    let running: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Temperature", systemImage: "thermometer.medium").font(.headline)
+                Spacer()
+                if running, let cabin, cabin < 18 {
+                    Label("Warming up", systemImage: "arrow.up.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Palette.accentSoft)
+                }
+            }
+            HStack(alignment: .top, spacing: 12) {
+                reading(title: "Outside", symbol: outsideFromCar ? "car.side" : "cloud.sun",
+                        value: outside,
+                        note: outside == nil ? "Not available yet"
+                              : (outsideFromCar ? "From the car's sensor" : "Weather near the car"),
+                        tint: tint(outside, outside: true))
+                reading(title: "Inside", symbol: "carseat.left",
+                        value: cabin,
+                        note: cabin == nil ? "Add a cabin sensor to the bridge" : comfort(cabin!),
+                        tint: tint(cabin, outside: false))
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(24)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func reading(title: String, symbol: String, value: Double?, note: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label(title, systemImage: symbol).font(.caption).foregroundStyle(.secondary)
+            Text(value.map { OutsideTemperature.text($0) } ?? "--")
+                .font(.system(size: 34, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(value == nil ? Color.secondary : tint)
+                .contentTransition(.numericText())
+                .animation(.easeInOut, value: value)
+            Text(note).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func comfort(_ c: Double) -> String {
+        if c < 5 { return running ? "Cold, heater is on" : "Cold inside" }
+        if c < 16 { return running ? "Getting warmer" : "Cool inside" }
+        if c <= 27 { return "Comfortable" }
+        if c <= 35 { return "Warm inside" }
+        return "Hot inside"
+    }
+
+    private func tint(_ c: Double?, outside: Bool) -> Color {
+        guard let c else { return .secondary }
+        if c <= 0 { return Palette.cool }
+        if c < 16 { return outside ? .primary : Palette.cool }
+        if c <= 27 { return outside ? .primary : Palette.good }
+        return .orange
     }
 }
 

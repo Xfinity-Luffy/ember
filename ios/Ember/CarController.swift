@@ -54,6 +54,11 @@ final class CarController: ObservableObject {
     /// Shows the vehicle switcher sheet.
     @Published var showingVehicles = false
     @Published var banner: Banner?
+    /// Outside temperature from the weather near the car, used when the car's own
+    /// sensor isn't reporting (the car is off).
+    @Published private(set) var weatherCelsius: Double?
+    private var weatherFetchedAt: Date?
+
     /// Set when a start was asked for while the battery is low; Home shows a confirmation.
     @Published var lowBatteryStartWarning: Double?
     @Published var selectedTab: AppTab = .remote
@@ -212,6 +217,18 @@ final class CarController: ObservableObject {
         return (false, banner?.text ?? "That didn't work. Open Ember for details.")
     }
 
+    /// Best outside temperature: the car's sensor if it's reporting, else the weather.
+    var outsideCelsius: Double? { vehicle.outsideCelsius ?? weatherCelsius }
+    var outsideIsFromCar: Bool { vehicle.outsideCelsius != nil }
+
+    /// Fetches the weather near the car at most every 15 minutes.
+    func refreshWeather() async {
+        if let at = weatherFetchedAt, Date().timeIntervalSince(at) < 15 * 60 { return }
+        guard let c = await OutsideTemperature.celsius() else { return }
+        weatherCelsius = c
+        weatherFetchedAt = Date()
+    }
+
     /// A one-line summary for "What's my car's status?".
     var statusSummary: String {
         guard link.isUsable else { return "\(carName): \(link.label)." }
@@ -228,6 +245,8 @@ final class CarController: ObservableObject {
         }
         if let f = vehicle.fuelPercent { parts.append("\(f)% fuel") }
         if let v = vehicle.batteryVolts { parts.append(String(format: "battery %.1f V", v)) }
+        if let c = vehicle.cabinCelsius { parts.append("\(OutsideTemperature.text(c)) inside") }
+        if let o = outsideCelsius { parts.append("\(OutsideTemperature.text(o)) outside") }
         return "\(carName) is " + parts.joined(separator: ", ") + "."
     }
 

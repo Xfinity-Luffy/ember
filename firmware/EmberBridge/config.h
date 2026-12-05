@@ -108,6 +108,18 @@
 #define BATTERY_DIVIDER_TOP_K    100   // resistor from 12 V, in kilohms
 #define BATTERY_DIVIDER_BOTTOM_K 22    // resistor to ground, in kilohms
 #define BATTERY_ADC_CAL_PERCENT  100   // fine-tune if your multimeter disagrees (e.g. 102)
+
+// ---------------------------------------------------------------------------
+//  Cabin temperature (Vehicle tab). Cars don't share this over OBD-II, so the
+//  bridge reads a 10k NTC thermistor (B = 3950) tucked under the dash:
+//       3.3 V ──[10k resistor]──┬──[10k NTC thermistor]── GND
+//                               └──▶ PIN_CABIN_NTC
+//  Use an input-only ADC1 pin (32–39). Set to -1 if you don't wire it.
+//  Outside temperature needs no wiring: it comes from the car over OBD-II
+//  while the car is on (the app shows local weather the rest of the time).
+// ---------------------------------------------------------------------------
+#define PIN_CABIN_NTC        36
+#define CABIN_NTC_BETA       3950
 #define FUEL_POLL_SECONDS    30   // how often to ask for fuel level while the car is on
 
 // The bridge only asks the car for data while it's awake (engine running, or

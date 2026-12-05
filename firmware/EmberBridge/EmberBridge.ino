@@ -20,6 +20,7 @@
 #include "mbedtls/md.h"
 #include "esp_random.h"
 #include "driver/twai.h"
+#include <math.h>
 #include "config.h"
 
 // ---- Protocol (must match CarProtocol.swift) ------------------------------
@@ -244,13 +245,17 @@ static void publishStatus(bool force) {
 
 // ---- Vehicle info: fuel level over OBD-II (read-only) ---------------------
 //  Vehicle packet (must match CarProtocol.swift):
-//  [ver=1][flags][fuel %][fuel age min LE16][FL FR RL RR tire psi*10 LE16 each][tire age min LE16][battery mV LE16]
-//  flags: bit0 fuel known, bit1 tires known, bit2 battery known. "Unknown" values are 0xFFFF.
-//  (Older apps read only the first 15 bytes, so the battery field is safely ignored by them.)
+//  [ver=1][flags][fuel %][fuel age min LE16][FL FR RL RR tire psi*10 LE16 each][tire age min LE16]
+//  [battery mV LE16][outside °C*10 signed LE16][cabin °C*10 signed LE16]
+//  flags: bit0 fuel, bit1 tires, bit2 battery, bit3 outside temp, bit4 cabin temp known.
+//  "Unknown" values are 0xFFFF. Older apps read only the bytes they know, so newer
+//  fields are safely ignored by them.
 static const uint8_t VFLAG_FUEL    = 0x01;
 static const uint8_t VFLAG_TIRES   = 0x02;
 static const uint8_t VFLAG_BATTERY = 0x04;
-static const size_t  VEHICLE_LEN   = 17;
+static const uint8_t VFLAG_OUTSIDE = 0x08;
+static const uint8_t VFLAG_CABIN   = 0x10;
+static const size_t  VEHICLE_LEN   = 21;
 
 static int16_t  fuelPercent    = -1;      // -1 = no reading yet
 static uint32_t fuelReadMs     = 0;
@@ -260,6 +265,11 @@ static bool     obdReady       = false;
 static int32_t  batteryMv      = -1;      // -1 = unknown
 static uint32_t batteryObdMs   = 0;       // last OBD voltage answer (preferred while fresh)
 static uint32_t lastBatteryAdcMs = 0;
+static const int16_t TEMP_UNKNOWN = INT16_MIN;
+static int16_t  outsideC10       = TEMP_UNKNOWN;  // car's outside sensor, °C × 10 (OBD-II PID 46)
+static uint32_t outsideObdMs     = 0;
+static int16_t  cabinC10         = TEMP_UNKNOWN;  // under-dash thermistor, °C × 10
+static uint32_t lastCabinMs      = 0;
 static uint8_t  lastVehicleSent[VEHICLE_LEN] = {0};
 
 static uint16_t minutesSince(uint32_t ms) {
@@ -285,9 +295,44 @@ static void buildVehicle(uint8_t* p) {
     uint16_t mv = batteryMv > 0xFFFE ? 0xFFFE : (uint16_t)batteryMv;
     p[15] = mv & 0xFF; p[16] = mv >> 8;
   }
+  // The car's outside reading is only current while the car is on; after
+  // 15 minutes the app falls back to the local weather.
+  if (outsideC10 != TEMP_UNKNOWN && millis() - outsideObdMs < 15UL * 60UL * 1000UL) {
+    p[1] |= VFLAG_OUTSIDE;
+    p[17] = (uint16_t)outsideC10 & 0xFF; p[18] = (uint16_t)outsideC10 >> 8;
+  }
+  if (cabinC10 != TEMP_UNKNOWN) {
+    p[1] |= VFLAG_CABIN;
+    p[19] = (uint16_t)cabinC10 & 0xFF; p[20] = (uint16_t)cabinC10 >> 8;
+  }
 }
 
 static void publishVehicle(bool force);
+
+/// Temperature from a 10k NTC thermistor below a 10k pull-up, in °C × 10.
+/// Returns TEMP_UNKNOWN when nothing (or a short) is connected.
+static int16_t ntcCelsius10(uint32_t pinMv) {
+  if (pinMv < 60 || pinMv > 3240) return TEMP_UNKNOWN;          // open circuit or short
+  double r = 10000.0 * pinMv / (3300.0 - pinMv);                 // thermistor resistance
+  double invT = 1.0 / 298.15 + log(r / 10000.0) / CABIN_NTC_BETA;
+  double c = 1.0 / invT - 273.15;
+  if (c < -40 || c > 90) return TEMP_UNKNOWN;
+  return (int16_t)lround(c * 10);
+}
+
+/// Reads the cabin thermistor every 30 s; republishes when it moves by 0.3 °C or more.
+static void readCabinTemp() {
+#if PIN_CABIN_NTC >= 0
+  if (lastCabinMs != 0 && millis() - lastCabinMs < 30000UL) return;
+  lastCabinMs = millis();
+  uint32_t sum = 0;
+  for (int i = 0; i < 8; i++) sum += analogReadMilliVolts(PIN_CABIN_NTC);
+  int16_t c10 = ntcCelsius10(sum / 8);
+  bool changed = (c10 == TEMP_UNKNOWN) != (cabinC10 == TEMP_UNKNOWN)
+              || (c10 != TEMP_UNKNOWN && abs(c10 - cabinC10) >= 3);
+  if (changed) { cabinC10 = c10; publishVehicle(false); }
+#endif
+}
 
 /// Battery voltage from the resistor divider, if wired. Readings under 3 V mean
 /// nothing is connected, so they're ignored.
@@ -320,6 +365,7 @@ static void publishVehicle(bool force) {
 // OBD-II answers (ID 0x7E8..0x7EF):
 //   mode 01 PID 2F (fuel level):             [len][0x41][0x2F][A]    -> A*100/255 %
 //   mode 01 PID 42 (control module voltage): [len][0x41][0x42][A][B] -> (A*256+B) mV
+//   mode 01 PID 46 (outside air temperature): [len][0x41][0x46][A]    -> A-40 °C
 static bool handleObdFrame(uint32_t id, const uint8_t* d, uint8_t len) {
   lastBusFrameMs = millis();
   if (id < 0x7E8 || id > 0x7EF || len < 4) return false;
@@ -334,6 +380,11 @@ static bool handleObdFrame(uint32_t id, const uint8_t* d, uint8_t len) {
     if (mv < 3000 || mv > 20000) return false;
     batteryMv = mv;
     batteryObdMs = millis();
+    return true;
+  }
+  if (d[2] == 0x46) {
+    outsideC10 = (int16_t)(((int)d[3] - 40) * 10);
+    outsideObdMs = millis();
     return true;
   }
   return false;
@@ -380,9 +431,11 @@ static void obdLoop() {
     twai_message_t q = {};
     q.identifier = 0x7DF;                 // OBD-II functional "anyone who knows" request
     q.data_length_code = 8;
-    static bool askVoltage = false;      // alternate: fuel, voltage, fuel, ...
-    const uint8_t pid = askVoltage ? 0x42 : 0x2F;
-    askVoltage = !askVoltage;
+    // Take turns: fuel level, battery voltage, outside temperature.
+    static const uint8_t pids[] = {0x2F, 0x42, 0x46};
+    static uint8_t next = 0;
+    const uint8_t pid = pids[next];
+    next = (next + 1) % 3;
     const uint8_t req[8] = {0x02, 0x01, pid, 0x55, 0x55, 0x55, 0x55, 0x55};
     memcpy(q.data, req, 8);
     twai_transmit(&q, 0);
@@ -665,6 +718,7 @@ void loop() {
 
   obdLoop();
   readBatteryAdc();
+  readCabinTemp();
 
   static uint32_t lastTick = 0;
   if (millis() - lastTick >= 1000) {
