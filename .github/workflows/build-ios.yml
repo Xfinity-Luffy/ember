@@ -64,6 +64,10 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/Ember.app Payload/
           zip -qry Ember.ipa Payload
           ls -lh Ember.ipa
+          echo "== App size =="
+          echo "Download (Ember.ipa): $(du -h Ember.ipa | cut -f1)"
+          echo "Installed (Ember.app): $(du -sh Payload/Ember.app | cut -f1)"
+          du -sh Payload/Ember.app/Ember Payload/Ember.app/PlugIns/* Payload/Ember.app/Assets.car 2>/dev/null || true
 
       - name: Upload Ember.ipa
         uses: actions/upload-artifact@v4

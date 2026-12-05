@@ -25,6 +25,8 @@ targets:
         NSFaceIDUsageDescription: Ember uses Face ID to confirm it's you before unlocking or starting the car.
         NSCameraUsageDescription: Ember uses the camera to scan your bridge key's QR code.
         NSSupportsLiveActivities: true
+        # Lets animations run at up to 120 Hz on ProMotion iPhones (otherwise capped at 60).
+        CADisableMinimumFrameDurationOnPhone: true
         UIBackgroundModes:
           - bluetooth-central
         CFBundleURLTypes:
